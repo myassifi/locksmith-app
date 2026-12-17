@@ -19,14 +19,16 @@ export function FloatingActionButton() {
     }
   };
 
-  const shouldShow = ['/inventory', '/customers', '/jobs'].includes(location.pathname);
+  const labels: Record<string, string> = { '/inventory': 'Add item', '/customers': 'Add customer', '/jobs': 'Add job' };
+  const label = labels[location.pathname];
 
-  if (!shouldShow) return null;
+  if (!label) return null;
 
   return (
     <Button
       size="icon"
-      className="fixed bottom-20 right-6 h-14 w-14 rounded-full shadow-lg md:hidden z-40 bg-primary text-primary-foreground hover:bg-primary/90"
+      aria-label={label}
+      className="fixed bottom-[calc(5rem+env(safe-area-inset-bottom))] right-4 h-14 w-14 rounded-full shadow-lg md:hidden z-40 bg-primary text-primary-foreground hover:bg-primary/90"
       onClick={handleClick}
     >
       <Plus className="h-6 w-6" />

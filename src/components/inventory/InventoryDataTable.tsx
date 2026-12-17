@@ -1,7 +1,9 @@
-import { Edit, Trash2 } from 'lucide-react';
+import { Edit, Trash2, SlidersHorizontal } from 'lucide-react';
 import { Button } from '@/components/ui/button';
-import { Badge } from '@/components/ui/badge';
 import { formatCurrency } from '@/lib/format';
+import { reorderQuantity } from '@/lib/inventory';
+import { StockPill } from '@/components/StockPill';
+import { fitmentLine } from '@/components/inventory/fitment';
 
 interface InventoryItem {
   id: string;
@@ -26,70 +28,55 @@ interface InventoryItem {
 interface InventoryDataTableProps {
   data: InventoryItem[];
   showReorderNeed?: boolean;
-  onQuantityChange: (id: string, newQuantity: number) => Promise<void>;
+  onQuantityChange?: (id: string, newQuantity: number) => Promise<void>;
+  onAdjust?: (item: InventoryItem) => void;
   onEdit: (item: InventoryItem) => void;
   onDelete: (id: string) => Promise<void>;
 }
 
-export function InventoryDataTable({ data, showReorderNeed, onQuantityChange, onEdit, onDelete }: InventoryDataTableProps) {
+/** Catalogue-density table for the desktop: hairline rules, the identifiers a locksmith searches by. */
+export function InventoryDataTable({ data, showReorderNeed, onAdjust, onEdit, onDelete }: InventoryDataTableProps) {
+  const th = 'px-3 py-2 text-left text-[13px] font-semibold text-muted-foreground';
   return (
-    <div className="rounded-xl border bg-card overflow-x-auto">
-      <table className="w-full">
-        <thead>
-          <tr className="border-b bg-muted/50">
-            <th className="p-3 text-left text-sm font-medium">Item Name</th>
-            <th className="p-3 text-left text-sm font-medium">SKU</th>
-            <th className="p-3 text-left text-sm font-medium">Make</th>
-            <th className="p-3 text-left text-sm font-medium">Model</th>
-            <th className="p-3 text-right text-sm font-medium">Quantity</th>
-            {showReorderNeed && (
-              <th className="p-3 text-right text-sm font-medium">Need</th>
-            )}
-            <th className="p-3 text-right text-sm font-medium">Unit Cost</th>
-            <th className="p-3 text-left text-sm font-medium">Supplier</th>
-            <th className="p-3 text-right text-sm font-medium">Actions</th>
+    <div className="plate overflow-x-auto">
+      <table className="w-full text-sm">
+        <thead className="border-b border-foreground/80">
+          <tr>
+            <th className={th}>Fits</th>
+            <th className={th}>Part</th>
+            <th className={th}>FCC ID</th>
+            <th className={th}>SKU</th>
+            <th className={`${th} text-right`}>On hand</th>
+            {showReorderNeed && <th className={`${th} text-right`}>Order</th>}
+            <th className={`${th} text-right`}>Cost</th>
+            <th className={th}>Supplier</th>
+            <th className={th}><span className="sr-only">Actions</span></th>
           </tr>
         </thead>
         <tbody>
           {data.map((item) => {
-            const isLowStock = item.quantity <= (item.low_stock_threshold ?? 3);
-            const threshold = item.low_stock_threshold ?? 3;
-            const reorderNeed = Math.max(0, threshold + 1 - item.quantity);
+            const title = item.item_name || item.sku || 'Unnamed part';
             return (
-              <tr key={item.id} className="border-b hover:bg-muted/50">
-                <td className="p-3">
-                  <div className="flex items-center gap-2">
-                    <span className="font-medium">{item.item_name}</span>
-                    {item.quantity === 0 ? (
-                      <Badge variant="destructive" className="text-xs">Out of Stock</Badge>
-                    ) : isLowStock ? (
-                      <Badge variant="outline" className="text-xs bg-amber-100 text-amber-800 border-amber-200 dark:bg-amber-950 dark:text-amber-400">Low Stock</Badge>
-                    ) : null}
-                  </div>
-                </td>
-                <td className="p-3 text-sm text-muted-foreground">{item.sku || '-'}</td>
-                <td className="p-3 text-sm text-muted-foreground">{item.make || '-'}</td>
-                <td className="p-3 text-sm text-muted-foreground">{item.model || '-'}</td>
-                <td className="p-3 text-right font-medium">{item.quantity}</td>
-                {showReorderNeed && (
-                  <td className="p-3 text-right font-medium text-primary">{reorderNeed}</td>
-                )}
-                <td className="p-3 text-right">{formatCurrency(item.cost || 0)}</td>
-                <td className="p-3 text-sm text-muted-foreground">{item.supplier || '-'}</td>
-                <td className="p-3">
-                  <div className="flex justify-end gap-2">
-                    <Button
-                      size="sm"
-                      variant="ghost"
-                      onClick={() => onEdit(item)}
-                    >
+              <tr key={item.id} className="border-b border-border last:border-b-0 hover:bg-accent/60">
+                <td className="px-3 py-2 font-narrow text-[15px] font-bold">{fitmentLine(item)}</td>
+                <td className="px-3 py-2">{title}</td>
+                <td className="px-3 py-2 font-narrow font-semibold">{item.fcc_id || '—'}</td>
+                <td className="px-3 py-2 font-narrow">{item.sku || '—'}</td>
+                <td className="px-3 py-2 text-right"><StockPill item={item} suffix="" /></td>
+                {showReorderNeed && <td className="px-3 py-2 text-right font-semibold tabular-nums text-warning">{reorderQuantity(item)}</td>}
+                <td className="px-3 py-2 text-right tabular-nums">{formatCurrency(item.cost || 0)}</td>
+                <td className="px-3 py-2 text-muted-foreground">{item.supplier || '—'}</td>
+                <td className="px-1 py-1">
+                  <div className="flex justify-end">
+                    {onAdjust && (
+                      <Button size="icon" variant="ghost" aria-label={`Adjust stock for ${title}`} onClick={() => onAdjust(item)}>
+                        <SlidersHorizontal className="h-4 w-4" />
+                      </Button>
+                    )}
+                    <Button size="icon" variant="ghost" aria-label={`Edit ${title}`} onClick={() => onEdit(item)}>
                       <Edit className="h-4 w-4" />
                     </Button>
-                    <Button
-                      size="sm"
-                      variant="ghost"
-                      onClick={() => onDelete(item.id)}
-                    >
+                    <Button size="icon" variant="ghost" className="hover:text-destructive" aria-label={`Delete ${title}`} onClick={() => onDelete(item.id)}>
                       <Trash2 className="h-4 w-4" />
                     </Button>
                   </div>

@@ -1,36 +1,31 @@
 import { Link, useLocation } from 'react-router-dom';
-import { Home, Package, Users, Briefcase } from 'lucide-react';
 import { cn } from '@/lib/utils';
-
-const navItems = [
-  { to: '/', icon: Home, label: 'Home' },
-  { to: '/inventory', icon: Package, label: 'Inventory' },
-  { to: '/customers', icon: Users, label: 'Customers' },
-  { to: '/jobs', icon: Briefcase, label: 'Jobs' },
-];
+import { navItems, isActivePath } from '@/components/nav';
 
 export function BottomNav() {
   const location = useLocation();
 
   return (
-    <nav className="fixed bottom-0 left-0 right-0 z-50 border-t border-sidebar-border bg-sidebar text-sidebar-foreground backdrop-blur-md md:hidden pb-[env(safe-area-inset-bottom)]">
-      <div className="flex items-center justify-around h-16">
-        {navItems.map((item) => {
+    <nav
+      aria-label="Main"
+      className="fixed bottom-0 left-0 right-0 z-50 border-t border-border bg-card md:hidden pb-[env(safe-area-inset-bottom)]"
+    >
+      <div className="grid h-16 grid-cols-4">
+        {navItems.filter((item) => item.primary).map((item) => {
           const Icon = item.icon;
-          const isActive = location.pathname === item.to;
+          const active = isActivePath(location.pathname, item.to);
           return (
             <Link
               key={item.to}
               to={item.to}
+              aria-current={active ? 'page' : undefined}
               className={cn(
-                'flex flex-col items-center justify-center gap-1 px-3 py-2 min-w-[4rem] min-h-[44px] transition-colors rounded-full',
-                isActive
-                  ? 'bg-sidebar-accent text-primary'
-                  : 'text-sidebar-foreground hover:text-white'
+                'flex flex-col items-center justify-center gap-0.5 border-t-[3px] font-narrow text-[13px] font-semibold transition-colors',
+                active ? 'border-primary text-primary' : 'border-transparent text-muted-foreground'
               )}
             >
-              <Icon className={cn('h-5 w-5', isActive && 'fill-current')} />
-              <span className="text-xs font-medium">{item.label}</span>
+              <Icon className="h-5 w-5" aria-hidden />
+              {item.label}
             </Link>
           );
         })}

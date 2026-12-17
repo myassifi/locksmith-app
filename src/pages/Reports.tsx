@@ -7,11 +7,14 @@ import { Card, CardContent, CardHeader, CardTitle, CardDescription } from '@/com
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { api } from '@/integrations/api/client';
 import { useAuth } from '@/hooks/useAuth';
-import { formatCurrency, formatNumber } from '@/lib/format';
+import { formatCurrency, formatNumber, toJobDay } from '@/lib/format';
+import { PageShell } from '@/components/mobile/PageShell';
+import { MoneyPanel } from '@/components/reports/MoneyPanel';
+import { toCsv } from '@/lib/csv';
 import { Skeleton } from '@/components/ui/skeleton';
 import { format, subDays, isThisMonth, isToday, startOfWeek, endOfWeek, startOfMonth, endOfMonth, subMonths, isWithinInterval, parseISO, isValid, startOfDay, endOfDay, addDays, differenceInCalendarDays, eachDayOfInterval } from 'date-fns';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { toast } from 'sonner';
+import { toast } from '@/hooks/use-toast';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { useJobsSocket } from '@/hooks/useSocket';
 import { BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer } from 'recharts';
@@ -24,7 +27,7 @@ interface Job {
   id: string;
   customer_name: string;
   service_type: string;
-  status: 'pending' | 'in_progress' | 'completed';
+  status: 'scheduled' | 'in_progress' | 'completed' | 'cancelled';
   price: number;
   created_at: string;
   updated_at?: string;
@@ -153,11 +156,12 @@ const fetchDashboardData = async (
       const allJobsRaw = await api.getJobs();
       const allJobs = (allJobsRaw || []).map((job: any) => ({
         id: job.id,
-        status: job.status as 'pending' | 'in_progress' | 'completed',
+        status: job.status as 'scheduled' | 'in_progress' | 'completed' | 'cancelled',
         price: Number(job.price) || 0,
         created_at: job.createdAt,
         updated_at: job.updatedAt || job.createdAt,
         job_date: job.jobDate || job.createdAt,
+        completed_at: job.completedAt as string | null,
         job_type: job.jobType || 'other',
         material_cost: Number(job.materialCost) || 0,
         customer_name: job.customer?.name || 'Unknown Customer',
@@ -182,22 +186,21 @@ const fetchDashboardData = async (
       lastMonth.setMonth(now.getMonth() - 1);
 
       const getJobDate = (job: { job_date?: string; created_at: string }) => {
-        const raw = job.job_date || job.created_at;
-        const parsed = parseISO(raw);
-        return isValid(parsed) ? parsed : new Date(raw);
+        if (job.job_date) {
+          const day = toJobDay(job.job_date);
+          if (isValid(day)) return day;
+        }
+        const parsed = parseISO(job.created_at);
+        return isValid(parsed) ? parsed : new Date(job.created_at);
       };
 
-      const getIncomeDate = (job: { updated_at?: string; job_date?: string; created_at: string }) => {
-        const raw = job.updated_at || job.job_date || job.created_at;
-        const parsed = parseISO(raw);
-        return isValid(parsed) ? parsed : new Date(raw);
+      // Revenue belongs to the day a job was completed, not to when it was last edited.
+      const completionDate = (job: { completed_at?: string | null; job_date?: string; created_at: string }) => {
+        if (job.completed_at) return new Date(job.completed_at);
+        return getJobDate(job);
       };
-
-      const getBasisDate = (job: { updated_at?: string; job_date?: string; created_at: string }) => {
-        const raw = job.updated_at || job.created_at;
-        const parsed = parseISO(raw);
-        return isValid(parsed) ? parsed : new Date(raw);
-      };
+      const getIncomeDate = completionDate;
+      const getBasisDate = completionDate;
 
       const resolveSelectionInterval = () => {
         if (dateRange === 'custom') {
@@ -236,7 +239,7 @@ const fetchDashboardData = async (
         return { label, start: preset.start, end: preset.end };
       };
       
-      const pendingJobs = allJobs.filter(job => job.status === 'pending').length || 0;
+      const pendingJobs = allJobs.filter(job => job.status === 'scheduled').length || 0;
       const inProgressJobs = allJobs.filter(job => job.status === 'in_progress').length || 0;
       const completedJobs = allJobs.filter(job => job.status === 'completed').length || 0;
       const totalJobs = allJobs.length || 0;
@@ -474,8 +477,7 @@ const fetchDashboardData = async (
           typeof i.low_stock_threshold === 'number' &&
           typeof i.quantity === 'number' &&
           i.quantity <= i.low_stock_threshold
-        )
-        .slice(0, 5);
+        );
 
       // Set dashboard data
       const dashboardData: DashboardData = {
@@ -515,7 +517,7 @@ const fetchDashboardData = async (
               id: job.id,
               customer_name: customerName,
               service_type: serviceType,
-              status: (job.status || 'pending') as 'pending' | 'in_progress' | 'completed',
+              status: (job.status || 'scheduled') as 'scheduled' | 'in_progress' | 'completed' | 'cancelled',
               price: job.price || 0,
               created_at: job.created_at,
             };
@@ -542,7 +544,7 @@ const fetchDashboardData = async (
     }
   };
 
-export default function Dashboard() {
+export default function Reports() {
   const { user } = useAuth();
   const navigate = useNavigate();
   const queryClient = useQueryClient();
@@ -637,8 +639,8 @@ export default function Dashboard() {
       }[dateRange];
       
       // Prepare CSV content
-      const csvContent = [
-        ['Heat Wave Locksmith - Dashboard Report'],
+      const csvContent = toCsv([
+        ['Heat Wave Locksmith - Report'],
         [`Date Range: ${dateRangeLabel}`],
         [`Generated: ${format(new Date(), 'MMM d, yyyy h:mm a')}`],
         [],
@@ -653,7 +655,7 @@ export default function Dashboard() {
         ['JOB STATISTICS'],
         ['Metric', 'Count'],
         ['Total Jobs', data.jobs.total],
-        ['Pending Jobs', data.jobs.pending],
+        ['Scheduled Jobs', data.jobs.pending],
         ['In Progress Jobs', data.jobs.inProgress],
         ['Completed Jobs', data.jobs.completed],
         ['Completion Rate', `${data.jobs.completionRate}%`],
@@ -671,49 +673,38 @@ export default function Dashboard() {
           `$${job.price.toFixed(2)}`,
           format(new Date(job.created_at), 'MMM d, yyyy')
         ])
-      ].map(row => row.join(',')).join('\n');
+      ]);
       
       // Create and download file
       const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
       const link = document.createElement('a');
       const url = URL.createObjectURL(blob);
       link.setAttribute('href', url);
-      link.setAttribute('download', `dashboard-report-${format(new Date(), 'yyyy-MM-dd')}.csv`);
+      link.setAttribute('download', `heatwave-report-${format(new Date(), 'yyyy-MM-dd')}.csv`);
       link.style.visibility = 'hidden';
       document.body.appendChild(link);
       link.click();
       document.body.removeChild(link);
       
-      toast.success('Report exported successfully', {
-        description: 'Your dashboard report has been downloaded',
-      });
+      toast({ title: 'Report downloaded', description: 'The CSV is in your downloads.' });
     } catch (error) {
       console.error('Export error:', error);
-      toast.error('Failed to export report', {
-        description: 'Please try again',
-      });
+      toast({ title: "Couldn't export the report", description: 'Try again.', variant: 'destructive' });
     }
   };
 
   const handleRefresh = async () => {
     setLastRefreshAttemptAt(new Date());
-    const toastId = toast.loading('Refreshing dashboard...');
     try {
       await queryClient.invalidateQueries({ queryKey: ['dashboard-data'] });
       await refetch({ throwOnError: true });
 
       setLastUpdatedAt(new Date());
 
-      toast.success('Dashboard refreshed', {
-        description: 'Latest data has been loaded'
-      , id: toastId
-      });
+
     } catch (error) {
       console.error('Dashboard refresh error:', error);
-      toast.error('Failed to refresh data', {
-        description: 'Please try again'
-      , id: toastId
-      });
+      toast({ title: "Couldn't refresh the report", description: 'Check your connection and try again.', variant: 'destructive' });
     }
   };
 
@@ -722,12 +713,12 @@ export default function Dashboard() {
       <div className="p-6 space-y-4">
         <div className="grid gap-4 md:grid-cols-2 lg:grid-cols-4">
           {[1, 2, 3, 4].map((i) => (
-            <Skeleton key={i} className="h-36 rounded-xl" />
+            <Skeleton key={i} className="h-36 rounded-sm" />
           ))}
         </div>
         <div className="grid gap-4 md:grid-cols-2">
           {[1, 2].map((i) => (
-            <Skeleton key={i} className="h-64 rounded-xl" />
+            <Skeleton key={i} className="h-64 rounded-sm" />
           ))}
         </div>
       </div>
@@ -739,7 +730,7 @@ export default function Dashboard() {
       <div className="flex-1 flex items-center justify-center p-8">
         <Card className="max-w-md w-full">
           <CardHeader>
-            <CardTitle className="text-destructive">Error Loading Dashboard</CardTitle>
+            <CardTitle className="text-destructive">Couldn't load the report</CardTitle>
             <CardDescription>
               {error instanceof Error ? error.message : 'An unexpected error occurred'}
             </CardDescription>
@@ -760,24 +751,11 @@ export default function Dashboard() {
   }
 
   return (
-    <div className="flex-1 space-y-6 p-4 md:p-8 pt-6">
-      
-      <div className="flex flex-col md:flex-row md:items-center md:justify-between gap-4">
-        <div>
-          <h1 className="text-2xl font-bold tracking-tight">Dashboard</h1>
-          <p className="text-muted-foreground">Today’s work, stock alerts, and business performance</p>
-        </div>
-        <div className="flex flex-wrap gap-2 items-center">
-          <Input
-            placeholder="Quick search jobs (press Enter)"
-            className="w-[220px] hidden md:block"
-            onKeyDown={(e) => {
-              const target = e.target as HTMLInputElement;
-              if (e.key === 'Enter' && target.value.trim()) {
-                navigate(`/jobs?q=${encodeURIComponent(target.value.trim())}`);
-              }
-            }}
-          />
+    <PageShell
+      title="Reports"
+      subtitle="Income, parts cost and profit for the period you pick."
+      actions={
+        <>
           <Select
             value={dateRange}
             onValueChange={(value: DateRange) => {
@@ -787,31 +765,24 @@ export default function Dashboard() {
               }
             }}
           >
-            <SelectTrigger className="w-[140px]">
-              <Calendar className="h-4 w-4 mr-2" />
+            <SelectTrigger className="h-11 w-[150px]" aria-label="Report period">
+              <Calendar className="mr-2 h-4 w-4" aria-hidden />
               <SelectValue />
             </SelectTrigger>
             <SelectContent>
               <SelectItem value="today">Today</SelectItem>
-              <SelectItem value="week">This Week</SelectItem>
-              <SelectItem value="month">This Month</SelectItem>
-              <SelectItem value="lastMonth">Last Month</SelectItem>
-              <SelectItem value="all">All Time</SelectItem>
+              <SelectItem value="week">This week</SelectItem>
+              <SelectItem value="month">This month</SelectItem>
+              <SelectItem value="lastMonth">Last month</SelectItem>
+              <SelectItem value="all">All time</SelectItem>
               <SelectItem value="custom">Custom…</SelectItem>
             </SelectContent>
           </Select>
-
           {dateRange === 'custom' && (
             <Popover>
               <PopoverTrigger asChild>
-                <Button
-                  variant="outline"
-                  className={cn(
-                    'justify-start text-left font-normal h-11 sm:h-10',
-                    !customRange?.from && 'text-muted-foreground'
-                  )}
-                >
-                  <Calendar className="h-4 w-4 mr-2" />
+                <Button variant="outline" className={cn('justify-start text-left font-normal', !customRange?.from && 'text-muted-foreground')}>
+                  <Calendar className="mr-2 h-4 w-4" aria-hidden />
                   {customRange?.from ? (
                     customRange.to && differenceInCalendarDays(customRange.to, customRange.from) !== 0
                       ? `${format(customRange.from, 'MMM d, yyyy')} – ${format(customRange.to, 'MMM d, yyyy')}`
@@ -821,115 +792,20 @@ export default function Dashboard() {
                   )}
                 </Button>
               </PopoverTrigger>
-              <PopoverContent className="w-auto p-0" align="start">
-                <CalendarComponent
-                  mode="range"
-                  selected={customRange}
-                  onSelect={setCustomRange}
-                  initialFocus
-                  className="p-3 pointer-events-auto"
-                />
+              <PopoverContent className="w-auto p-0" align="end">
+                <CalendarComponent mode="range" selected={customRange} onSelect={setCustomRange} initialFocus className="pointer-events-auto p-3" />
               </PopoverContent>
             </Popover>
           )}
-          <Button 
-            variant="outline" 
-            size="sm" 
-            onClick={exportToCSV}
-            disabled={data.jobs.total === 0}
-            className="gap-1"
-          >
-            <Download className="h-4 w-4" />
-            <span className="hidden sm:inline">Export</span>
+          <Button variant="outline" onClick={exportToCSV} disabled={data.jobs.total === 0} className="gap-2">
+            <Download className="h-4 w-4" aria-hidden />
+            Export CSV
           </Button>
-          <Button 
-            variant="outline" 
-            size="sm" 
-            onClick={handleRefresh}
-            className="px-3"
-            title="Refresh"
-          >
-            <RefreshCw className={`h-4 w-4 ${isFetching ? 'animate-spin' : ''}`} />
-          </Button>
-          {(() => {
-            const ts = lastUpdatedAt ?? (dataUpdatedAt ? new Date(dataUpdatedAt) : null);
-            if (isFetching) {
-              return (
-                <span className="text-xs text-muted-foreground">
-                  Refreshing
-                </span>
-              );
-            }
-            if (ts) {
-              return (
-                <span className="text-xs text-muted-foreground">
-                  Updated {format(ts, 'h:mm:ss a')}
-                </span>
-              );
-            }
-            if (lastRefreshAttemptAt) {
-              return (
-                <span className="text-xs text-muted-foreground">
-                  Attempted {format(lastRefreshAttemptAt, 'h:mm:ss a')}
-                </span>
-              );
-            }
-            return (
-              <span className="text-xs text-muted-foreground">
-                Not updated yet
-              </span>
-            );
-          })()}
-        </div>
-      </div>
-
-      {/* Quick Actions */}
-      <div>
-        <h2 className="text-lg font-semibold mb-3 px-1">Quick Actions</h2>
-        <div className="flex flex-wrap gap-2">
-          <Button onClick={() => navigate('/jobs?new=true')} className="gap-2">
-            <Plus className="h-4 w-4" />
-            Create Job
-          </Button>
-          <Button variant="outline" onClick={() => navigate('/inventory')} className="gap-2">
-            <Package className="h-4 w-4" />
-            Add Inventory
-          </Button>
-          <Button variant="outline" onClick={() => navigate('/customers')} className="gap-2">
-            <Users className="h-4 w-4" />
-            View Customers
-          </Button>
-        </div>
-      </div>
-
-      <div>
-        <div className="mb-3 flex items-center justify-between px-1">
-          <div>
-            <h2 className="text-lg font-semibold">Today</h2>
-            <p className="text-sm text-muted-foreground">The work that needs attention first</p>
-          </div>
-        </div>
-        <div className="grid gap-3 md:grid-cols-3">
-          <Card className="cursor-pointer transition-colors hover:border-primary/40" onClick={() => navigateToJobs({ status: 'pending' })} role="button" tabIndex={0}>
-            <CardContent className="flex items-center justify-between p-5">
-              <div><p className="text-sm text-muted-foreground">Pending jobs</p><p className="mt-1 text-3xl font-semibold">{data.jobs.pending}</p><p className="mt-1 text-xs text-muted-foreground">Waiting to be started</p></div>
-              <Clock className="h-8 w-8 text-amber-500" />
-            </CardContent>
-          </Card>
-          <Card className="cursor-pointer transition-colors hover:border-primary/40" onClick={() => navigateToJobs({ status: 'in_progress' })} role="button" tabIndex={0}>
-            <CardContent className="flex items-center justify-between p-5">
-              <div><p className="text-sm text-muted-foreground">In progress</p><p className="mt-1 text-3xl font-semibold">{data.jobs.inProgress}</p><p className="mt-1 text-xs text-muted-foreground">Active work</p></div>
-              <Briefcase className="h-8 w-8 text-primary" />
-            </CardContent>
-          </Card>
-          <Card className="cursor-pointer transition-colors hover:border-primary/40" onClick={() => navigate('/inventory')} role="button" tabIndex={0}>
-            <CardContent className="flex items-center justify-between p-5">
-              <div><p className="text-sm text-muted-foreground">Stock alerts</p><p className="mt-1 text-3xl font-semibold">{data.reminders.lowStock.length}</p><p className="mt-1 text-xs text-muted-foreground">At or below reorder level</p></div>
-              <AlertCircle className="h-8 w-8 text-destructive" />
-            </CardContent>
-          </Card>
-        </div>
-      </div>
+        </>
+      }
+    >
+    <div className="space-y-6">
+      <MoneyPanel />
 
       {/* Income Overview */}
       <div>
@@ -937,6 +813,8 @@ export default function Dashboard() {
         <div className="grid gap-3 grid-cols-1 sm:grid-cols-2 lg:grid-cols-5">
           <Card
             role="button"
+            tabIndex={0}
+            onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); (e.currentTarget as HTMLElement).click(); } }}
             onClick={() =>
               navigateToJobs({
                 status: 'completed',
@@ -944,15 +822,15 @@ export default function Dashboard() {
                 to: data.selection.end || undefined,
               })
             }
-            className="cursor-pointer hover:shadow-sm transition-shadow"
+            className="cursor-pointer transition-colors duration-base ease-out hover:border-foreground/40"
           >
             <CardHeader className="flex flex-row items-center justify-between space-y-0 pb-2">
               <CardTitle className="text-sm font-medium">Income</CardTitle>
               <div className="flex items-center gap-1">
                 {data.selection.changePct !== 0 && (
                   data.selection.changePct > 0
-                    ? <ArrowUp className="h-4 w-4 text-green-600" />
-                    : <ArrowDown className="h-4 w-4 text-red-600" />
+                    ? <ArrowUp className="h-4 w-4 text-success" />
+                    : <ArrowDown className="h-4 w-4 text-destructive" />
                 )}
                 <DollarSign className="h-4 w-4 text-muted-foreground" />
               </div>
@@ -964,7 +842,7 @@ export default function Dashboard() {
                 {data.selection.start && data.selection.end && (
                   <>
                     <span>•</span>
-                    <span className={data.selection.changePct > 0 ? 'text-green-600' : data.selection.changePct < 0 ? 'text-red-600' : 'text-muted-foreground'}>
+                    <span className={data.selection.changePct > 0 ? 'text-success' : data.selection.changePct < 0 ? 'text-destructive' : 'text-muted-foreground'}>
                       {data.selection.changePct > 0 ? '+' : ''}{data.selection.changePct}%
                     </span>
                   </>
@@ -975,6 +853,8 @@ export default function Dashboard() {
           
           <Card
             role="button"
+            tabIndex={0}
+            onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); (e.currentTarget as HTMLElement).click(); } }}
             onClick={() =>
               navigateToJobs({
                 status: 'completed',
@@ -982,11 +862,11 @@ export default function Dashboard() {
                 to: data.selection.end || undefined,
               })
             }
-            className="cursor-pointer hover:shadow-sm transition-shadow"
+            className="cursor-pointer transition-colors duration-base ease-out hover:border-foreground/40"
           >
             <CardHeader className="flex flex-row items-center justify-between space-y-0 pb-2">
               <CardTitle className="text-sm font-medium">Profit</CardTitle>
-              <CheckCircle className="h-4 w-4 text-green-600" />
+              <CheckCircle className="h-4 w-4 text-success" />
             </CardHeader>
             <CardContent>
               <div className="text-2xl font-bold">{formatCurrency(data.selection.profit)}</div>
@@ -998,6 +878,8 @@ export default function Dashboard() {
 
           <Card
             role="button"
+            tabIndex={0}
+            onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); (e.currentTarget as HTMLElement).click(); } }}
             onClick={() =>
               navigateToJobs({
                 status: 'completed',
@@ -1005,7 +887,7 @@ export default function Dashboard() {
                 to: data.selection.end || undefined,
               })
             }
-            className="cursor-pointer hover:shadow-sm transition-shadow"
+            className="cursor-pointer transition-colors duration-base ease-out hover:border-foreground/40"
           >
             <CardHeader className="flex flex-row items-center justify-between space-y-0 pb-2">
               <CardTitle className="text-sm font-medium">Material Cost</CardTitle>
@@ -1019,6 +901,8 @@ export default function Dashboard() {
           
           <Card
             role="button"
+            tabIndex={0}
+            onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); (e.currentTarget as HTMLElement).click(); } }}
             onClick={() =>
               navigateToJobs({
                 status: 'completed',
@@ -1026,7 +910,7 @@ export default function Dashboard() {
                 to: data.selection.end || undefined,
               })
             }
-            className="cursor-pointer hover:shadow-sm transition-shadow"
+            className="cursor-pointer transition-colors duration-base ease-out hover:border-foreground/40"
           >
             <CardHeader className="flex flex-row items-center justify-between space-y-0 pb-2">
               <CardTitle className="text-sm font-medium">Completed Jobs</CardTitle>
@@ -1040,6 +924,8 @@ export default function Dashboard() {
           
           <Card
             role="button"
+            tabIndex={0}
+            onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); (e.currentTarget as HTMLElement).click(); } }}
             onClick={() =>
               navigateToJobs({
                 status: 'completed',
@@ -1047,7 +933,7 @@ export default function Dashboard() {
                 to: data.selection.end || undefined,
               })
             }
-            className="cursor-pointer hover:shadow-sm transition-shadow"
+            className="cursor-pointer transition-colors duration-base ease-out hover:border-foreground/40"
           >
             <CardHeader className="flex flex-row items-center justify-between space-y-0 pb-2">
               <CardTitle className="text-sm font-medium">Average Job Value</CardTitle>
@@ -1198,7 +1084,7 @@ export default function Dashboard() {
                       return null;
                     }}
                   />
-                  <Bar dataKey="count" fill="hsl(var(--accent))" radius={[8,8,8,8]} />
+                  <Bar dataKey="count" fill="hsl(var(--primary))" radius={[8,8,8,8]} />
                 </BarChart>
               </ResponsiveContainer>
             )}
@@ -1213,18 +1099,18 @@ export default function Dashboard() {
           </CardHeader>
           <CardContent>
             {/* Inventory Investment KPI */}
-            <div className="mb-6 p-4 bg-gradient-to-r from-emerald-50 to-teal-50 dark:from-emerald-950 dark:to-teal-950 rounded-lg border border-emerald-200 dark:border-emerald-800">
+            <div className="mb-6 p-4 plate">
               <div className="flex items-center justify-between">
                 <div>
                   <p className="text-sm text-muted-foreground mb-1">Total Inventory Investment</p>
-                  <p className="text-3xl font-bold text-emerald-700 dark:text-emerald-400">
+                  <p className="text-3xl font-bold text-success">
                     {formatCurrency(data.financial.inventoryInvestment)}
                   </p>
                   <p className="text-xs text-muted-foreground mt-1">
                     Sum of all unit costs × quantities in stock
                   </p>
                 </div>
-                <Package className="h-12 w-12 text-emerald-600 dark:text-emerald-400 opacity-50" />
+                <Package className="h-12 w-12 text-success opacity-50" />
               </div>
             </div>
 
@@ -1246,22 +1132,22 @@ export default function Dashboard() {
                     <tr key={idx} className="border-b hover:bg-muted/50 transition-colors">
                       <td className="py-3 px-4 font-medium">{month.month}</td>
                       <td className="text-right py-3 px-4 text-muted-foreground">{month.jobCount}</td>
-                      <td className="text-right py-3 px-4 text-accent">
+                      <td className="text-right py-3 px-4 text-foreground">
                         {formatCurrency(month.materialCost)}
                       </td>
-                      <td className="text-right py-3 px-4 text-primary font-medium">
+                      <td className="text-right py-3 px-4 font-medium">
                         {formatCurrency(month.revenue)}
                       </td>
                       <td className="text-right py-3 px-4 font-semibold">
-                        <span className={month.profit >= 0 ? 'text-green-600 dark:text-green-400' : 'text-red-600 dark:text-red-400'}>
+                        <span className={month.profit >= 0 ? 'text-success' : 'text-destructive'}>
                           {formatCurrency(month.profit)}
                         </span>
                       </td>
                       <td className="text-right py-3 px-4">
                         <span className={`font-medium ${
-                          month.profitMargin >= 50 ? 'text-green-600 dark:text-green-400' :
-                          month.profitMargin >= 25 ? 'text-yellow-600 dark:text-yellow-400' :
-                          'text-red-600 dark:text-red-400'
+                          month.profitMargin >= 50 ? 'text-success' :
+                          month.profitMargin >= 25 ? 'text-warning' :
+                          'text-destructive'
                         }`}>
                           {month.profitMargin.toFixed(1)}%
                         </span>
@@ -1274,13 +1160,13 @@ export default function Dashboard() {
                     <td className="text-right py-3 px-4">
                       {data.financial.monthlyAnalysis.reduce((sum, m) => sum + m.jobCount, 0)}
                     </td>
-                    <td className="text-right py-3 px-4 text-orange-600 dark:text-orange-400">
+                    <td className="text-right py-3 px-4 text-foreground">
                       {formatCurrency(data.financial.monthlyAnalysis.reduce((sum, m) => sum + m.materialCost, 0))}
                     </td>
-                    <td className="text-right py-3 px-4 text-primary">
+                    <td className="text-right py-3 px-4">
                       {formatCurrency(data.financial.monthlyAnalysis.reduce((sum, m) => sum + m.revenue, 0))}
                     </td>
-                    <td className="text-right py-3 px-4 text-green-600 dark:text-green-400">
+                    <td className="text-right py-3 px-4 text-success">
                       {formatCurrency(data.financial.monthlyAnalysis.reduce((sum, m) => sum + m.profit, 0))}
                     </td>
                     <td className="text-right py-3 px-4">
@@ -1298,21 +1184,21 @@ export default function Dashboard() {
 
             {/* Summary Insights */}
             <div className="mt-6 grid grid-cols-1 md:grid-cols-3 gap-4">
-              <div className="p-4 bg-accent/10 dark:bg-accent/20 rounded-lg border border-accent/20 dark:border-accent/30">
+              <div className="p-4 plate">
                 <p className="text-xs text-muted-foreground mb-1">Total Materials Used</p>
-                <p className="text-xl font-bold text-accent">
+                <p className="text-xl font-bold text-foreground">
                   {formatCurrency(data.financial.monthlyAnalysis.reduce((sum, m) => sum + m.materialCost, 0))}
                 </p>
               </div>
-              <div className="p-4 bg-primary/10 dark:bg-primary/20 rounded-lg border border-primary/20 dark:border-primary/30">
+              <div className="p-4 plate">
                 <p className="text-xs text-muted-foreground mb-1">Total Revenue (6 months)</p>
-                <p className="text-xl font-bold text-primary">
+                <p className="text-xl font-bold">
                   {formatCurrency(data.financial.monthlyAnalysis.reduce((sum, m) => sum + m.revenue, 0))}
                 </p>
               </div>
-              <div className="p-4 bg-green-50 dark:bg-green-950 rounded-lg border border-green-200 dark:border-green-800">
+              <div className="plate p-4">
                 <p className="text-xs text-muted-foreground mb-1">Total Profit (6 months)</p>
-                <p className="text-xl font-bold text-green-700 dark:text-green-400">
+                <p className="text-xl font-bold text-success">
                   {formatCurrency(data.financial.monthlyAnalysis.reduce((sum, m) => sum + m.profit, 0))}
                 </p>
               </div>
@@ -1344,18 +1230,19 @@ export default function Dashboard() {
             <div className="space-y-4">
               {data.jobs.recent.length > 0 ? (
                 data.jobs.recent.map((job) => (
-                  <div 
-                    key={job.id} 
-                    className="flex items-center justify-between p-3 border rounded-lg hover:bg-muted/50 transition-colors"
-                    onClick={() => navigate(`/jobs/${job.id}`)}
+                  <button
+                    type="button"
+                    key={job.id}
+                    className="flex w-full items-center justify-between p-3 border rounded-lg text-left hover:bg-muted/50 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                    onClick={() => navigate(`/jobs?job=${encodeURIComponent(job.id)}`)}
                   >
                     <div className="flex items-center space-x-4">
                       <div className={`p-2 rounded-full ${
                         job.status === 'completed' 
-                          ? 'bg-green-100 text-green-600 dark:bg-green-900/50' 
+                          ? 'bg-success/10 text-success' 
                           : job.status === 'in_progress'
                           ? 'bg-primary/10 text-primary dark:bg-primary/20'
-                          : 'bg-amber-100 text-amber-600 dark:bg-amber-900/50'
+                          : 'bg-warning/10 text-warning'
                       }`}>
                         {job.status === 'completed' ? (
                           <CheckCircle className="h-5 w-5" />
@@ -1376,7 +1263,7 @@ export default function Dashboard() {
                         {format(new Date(job.created_at), 'MMM d, yyyy')}
                       </p>
                     </div>
-                  </div>
+                  </button>
                 ))
               ) : (
                 <div className="flex flex-col items-center justify-center py-12 text-center">
@@ -1402,5 +1289,6 @@ export default function Dashboard() {
         </Card>
       </div>
     </div>
+    </PageShell>
   );
 }

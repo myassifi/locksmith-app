@@ -2,8 +2,17 @@ import { Prisma, PrismaClient } from '@prisma/client';
 import { createHash, randomUUID } from 'crypto';
 import { ApiError, object, text, number, fields, date } from './validation';
 
-const jobInclude = { customer: true, inventory: { include: { inventoryItem: true } } } as const;
-const completed = (status: string) => status === 'completed' || status === 'paid';
+export const jobInclude = { customer: true, inventory: { include: { inventoryItem: true } }, payments: { orderBy: { paidAt: 'asc' as const } } };
+export const jobStatuses = ['scheduled', 'in_progress', 'completed', 'cancelled'];
+export const paymentMethods = ['cash', 'card', 'zelle', 'venmo', 'cashapp', 'check', 'other'];
+export const toCents = (amount: number) => Math.round(amount * 100);
+export const paidCentsOf = (payments: { amountCents: number; voidedAt?: Date | null }[]) =>
+  payments.reduce((sum, payment) => sum + (payment.voidedAt ? 0 : payment.amountCents), 0);
+export function paymentStatusFor(price: number, paidCents: number) {
+  if (paidCents <= 0) return 'unpaid';
+  return paidCents >= toCents(price) ? 'paid' : 'partial';
+}
+const completed = (status: string) => status === 'completed';
 const inventoryTextFields = ['sku', 'fccId', 'category', 'make', 'model', 'keyType', 'module', 'supplier', 'imageUrl'] as const;
 
 export function inventoryData(value: unknown, partial = false) {
@@ -54,7 +63,7 @@ export class Operations {
   async saveInventory(tx: Prisma.TransactionClient, userId: string, value: unknown, id?: string) {
     const body = object(value);
     const data = inventoryData(body, !!id);
-    const before = id ? await tx.inventoryItem.findFirst({ where: { id, userId } }) : null;
+    const before = id ? await tx.inventoryItem.findFirst({ where: { id, userId, archivedAt: null } }) : null;
     if (id && !before) throw new ApiError(404, 'Item not found');
     if (before && body.quantity !== undefined) {
       if (body.expectedVersion !== before.version) throw new ApiError(409, 'Stock changed. Refresh this item before saving its count.');
@@ -63,7 +72,7 @@ export class Operations {
     const to = body.yearTo !== undefined ? body.yearTo : before?.yearTo;
     if (typeof from === 'number' && typeof to === 'number' && from > to) throw new ApiError(400, 'End year must be after start year');
     if (typeof data.sku === 'string') {
-      const items = await tx.inventoryItem.findMany({ where: { userId }, select: { id: true, sku: true } });
+      const items = await tx.inventoryItem.findMany({ where: { userId, archivedAt: null }, select: { id: true, sku: true } });
       if (items.some(item => item.id !== id && item.sku?.trim().toUpperCase() === data.sku)) throw new ApiError(409, 'This SKU already exists');
     }
     if (before) {
@@ -92,7 +101,7 @@ export class Operations {
     const reason = text(body.reason, 'Reason', true)!;
     if (!['purchased', 'used', 'damaged', 'returned', 'correction'].includes(reason)) throw new ApiError(400, 'Choose a valid adjustment reason');
     const note = text(body.note, 'Note');
-    const item = await tx.inventoryItem.findFirst({ where: { id, userId } });
+    const item = await tx.inventoryItem.findFirst({ where: { id, userId, archivedAt: null } });
     if (!item) throw new ApiError(404, 'Item not found');
     if (body.expectedVersion !== item.version) throw new ApiError(409, 'Stock changed. Refresh before adjusting it.');
     const quantityAfter = item.quantity + delta;
@@ -118,7 +127,7 @@ export class Operations {
     fields(body, ['ids', 'action', 'quantity', 'supplier', 'lowStockThreshold', 'versions']);
     if (!Array.isArray(body.ids) || !body.ids.length || body.ids.length > 500 || body.ids.some(id => typeof id !== 'string')) throw new ApiError(400, 'Select 1–500 items');
     const ids = [...new Set(body.ids as string[])].sort();
-    const items = await tx.inventoryItem.findMany({ where: { userId, id: { in: ids } } });
+    const items = await tx.inventoryItem.findMany({ where: { userId, id: { in: ids }, archivedAt: null } });
     if (items.length !== ids.length) throw new ApiError(404, 'One or more items are unavailable');
     const action = body.action || 'add';
     if (!['add', 'subtract', 'set'].includes(String(action))) throw new ApiError(400, 'Invalid stock action');
@@ -147,7 +156,7 @@ export class Operations {
 
   async saveJob(tx: Prisma.TransactionClient, userId: string, value: unknown, id?: string) {
     const body = object(value);
-    fields(body, ['customerId', 'jobType', 'serviceType', 'vehicleDetails', 'vehicleYear', 'status', 'price', 'materialCost', 'miles', 'jobDate', 'notes', 'inventory', 'expectedVersion']);
+    fields(body, ['customerId', 'jobType', 'serviceType', 'vehicleDetails', 'vehicleYear', 'status', 'price', 'materialCost', 'miles', 'jobDate', 'appointmentTime', 'notes', 'inventory', 'expectedVersion']);
     const before = id ? await tx.job.findFirst({ where: { id, userId }, include: jobInclude }) : null;
     if (id && !before) throw new ApiError(404, 'Job not found');
     if (before && body.expectedVersion !== before.version) throw new ApiError(409, 'This job changed. Refresh before editing it.');
@@ -156,9 +165,18 @@ export class Operations {
     if (!before || body.jobType !== undefined) data.jobType = text(body.jobType, 'Job type', true)!;
     for (const key of ['price', 'miles'] as const) if (body[key] !== undefined) data[key] = number(body[key], key);
     if (body.jobDate !== undefined) data.jobDate = date(body.jobDate, 'Job date');
-    const status = body.status === undefined ? before?.status || 'pending' : text(body.status, 'Status', true)!;
-    if (!['pending', 'in_progress', 'completed', 'paid', 'cancelled'].includes(status)) throw new ApiError(400, 'Invalid job status');
+    let status = body.status === undefined ? before?.status || 'scheduled' : text(body.status, 'Status', true)!;
+    if (status === 'pending') status = 'scheduled'; // name used before the status split
+    if (status === 'paid') throw new ApiError(400, 'Record a payment instead of setting the status to paid. Refresh the app if you see this.');
+    if (!jobStatuses.includes(status)) throw new ApiError(400, 'Invalid job status');
     data.status = status;
+    if (body.appointmentTime !== undefined) {
+      const time = text(body.appointmentTime, 'Appointment time');
+      if (time && !/^([01]\d|2[0-3]):[0-5]\d$/.test(time)) throw new ApiError(400, 'Appointment time must look like 14:30');
+      data.appointmentTime = time;
+    }
+    if (completed(status) && !(before && completed(before.status))) data.completedAt = new Date();
+    else if (!completed(status)) data.completedAt = null;
     if (typeof data.customerId === 'string' && !await tx.customer.findFirst({ where: { id: data.customerId, userId } })) throw new ApiError(404, 'Customer not found');
     let selections: Array<{ inventoryItemId: string; quantityUsed: number; unitCost: number }>;
     if (body.inventory === undefined) selections = (before?.inventory || []).map(link => ({ inventoryItemId: link.inventoryItemId, quantityUsed: link.quantityUsed, unitCost: link.unitCost }));
@@ -176,6 +194,7 @@ export class Operations {
         const item = await tx.inventoryItem.findFirst({ where: { id: itemId, userId } });
         if (!item) throw new ApiError(404, 'Inventory item not found');
         const old = before?.inventory.find(link => link.inventoryItemId === itemId);
+        if (item.archivedAt && !old) throw new ApiError(404, 'Inventory item not found');
         selections.push({ inventoryItemId: itemId, quantityUsed, unitCost: before?.stockTracked && old ? old.unitCost : item.cost });
       }
     }
@@ -189,8 +208,56 @@ export class Operations {
     if (tracked) data.materialCost = selections.reduce((sum, link) => sum + link.unitCost * link.quantityUsed, 0);
     else if (body.materialCost !== undefined) data.materialCost = number(body.materialCost, 'Material cost');
     const links = selections.map(link => ({ ...link }));
+    const price = typeof data.price === 'number' ? data.price : before?.price ?? 0;
+    const paidCents = paidCentsOf(before?.payments || []);
+    if (paidCents > toCents(price)) throw new ApiError(409, 'The price is less than what has already been paid. Remove a payment first.');
+    data.paymentStatus = paymentStatusFor(price, paidCents);
     if (before) return tx.job.update({ where: { id: before.id, userId, version: before.version }, data: { ...data, version: { increment: 1 }, inventory: { deleteMany: {}, create: links } }, include: jobInclude });
-    return tx.job.create({ data: { ...data, id: jobId, jobType: data.jobType as string, userId, stockTracked: true, inventory: { create: links } } as Prisma.JobUncheckedCreateInput, include: jobInclude });
+    const last = await tx.job.findFirst({ where: { userId, jobNumber: { not: null } }, orderBy: { jobNumber: 'desc' }, select: { jobNumber: true } });
+    // The counter only moves forward, so a deleted job's number is never issued again.
+    const owner = await tx.user.findUniqueOrThrow({ where: { id: userId }, select: { lastJobNumber: true } });
+    const jobNumber = Math.max(owner.lastJobNumber, last?.jobNumber ?? 1000) + 1;
+    await tx.user.update({ where: { id: userId }, data: { lastJobNumber: jobNumber } });
+    return tx.job.create({ data: { ...data, jobNumber, id: jobId, jobType: data.jobType as string, userId, stockTracked: true, inventory: { create: links } } as Prisma.JobUncheckedCreateInput, include: jobInclude });
+  }
+
+  async addPayment(tx: Prisma.TransactionClient, userId: string, jobId: string, value: unknown) {
+    const body = object(value);
+    fields(body, ['amount', 'method', 'note', 'reference', 'paidAt']);
+    const amountCents = toCents(number(body.amount, 'Payment amount'));
+    if (amountCents <= 0) throw new ApiError(400, 'Payment amount must be more than zero');
+    const method = text(body.method, 'Payment method', true)!;
+    if (!paymentMethods.includes(method)) throw new ApiError(400, 'Choose a valid payment method');
+    const job = await tx.job.findFirst({ where: { id: jobId, userId }, include: { payments: true } });
+    if (!job) throw new ApiError(404, 'Job not found');
+    if (job.status === 'cancelled') throw new ApiError(409, "Cancelled jobs can't take payments");
+    let paidAt = new Date();
+    if (body.paidAt) {
+      // A calendar day (yyyy-MM-dd), stored at midday so it shows as the same day everywhere.
+      const day = text(body.paidAt, 'Payment date', true)!;
+      paidAt = date(`${day}T12:00:00.000Z`, 'Payment date');
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(day) || paidAt.getTime() > Date.now() + 36 * 3600 * 1000) throw new ApiError(400, "The payment date can't be in the future");
+    }
+    const paid = paidCentsOf(job.payments);
+    const balance = toCents(job.price) - paid;
+    if (balance <= 0) throw new ApiError(409, job.price > 0 ? 'This job is already paid in full' : 'Set a price on the job before taking payment');
+    if (amountCents > balance) throw new ApiError(409, `Only $${(balance / 100).toFixed(2)} is still owed`);
+    await tx.payment.create({ data: { userId, jobId, amountCents, method, paidAt, note: text(body.note, 'Note'), reference: text(body.reference, 'Reference') } });
+    return tx.job.update({ where: { id: job.id, userId, version: job.version }, data: { paymentStatus: paymentStatusFor(job.price, paid + amountCents), version: { increment: 1 } }, include: jobInclude });
+  }
+
+  /** Voids rather than deletes: the record stays with the date and reason, and stops counting. */
+  async removePayment(tx: Prisma.TransactionClient, userId: string, jobId: string, paymentId: string, value: unknown = {}) {
+    const body = object(value);
+    fields(body, ['reason']);
+    const job = await tx.job.findFirst({ where: { id: jobId, userId }, include: { payments: true } });
+    if (!job) throw new ApiError(404, 'Job not found');
+    const payment = job.payments.find(entry => entry.id === paymentId);
+    if (!payment) throw new ApiError(404, 'Payment not found');
+    if (payment.voidedAt) throw new ApiError(409, 'This payment was already removed');
+    await tx.payment.update({ where: { id: payment.id }, data: { voidedAt: new Date(), voidReason: text(body.reason, 'Reason') } });
+    const paid = paidCentsOf(job.payments) - payment.amountCents;
+    return tx.job.update({ where: { id: job.id, userId, version: job.version }, data: { paymentStatus: paymentStatusFor(job.price, paid), version: { increment: 1 } }, include: jobInclude });
   }
 
   private async adjustStock(tx: Prisma.TransactionClient, userId: string, deltas: Map<string, number>, jobId?: string) {
@@ -198,7 +265,7 @@ export class Operations {
       if (!delta) continue;
       const before = await tx.inventoryItem.findFirst({ where: { id, userId } });
       if (!before) throw new ApiError(409, 'An inventory item is unavailable. No changes were saved.');
-      const result = await tx.inventoryItem.updateMany({ where: { id, userId, ...(delta > 0 ? { quantity: { gte: delta } } : {}) }, data: { quantity: { decrement: delta }, version: { increment: 1 } } });
+      const result = await tx.inventoryItem.updateMany({ where: { id, userId, ...(delta > 0 ? { quantity: { gte: delta } } : {}) }, data: { quantity: { decrement: delta }, version: { increment: 1 }, ...(delta < 0 ? { archivedAt: null } : {}) } });
       if (result.count !== 1) throw new ApiError(409, 'Not enough stock for this job, or an item is unavailable. No changes were saved.');
       await tx.inventoryMovement.create({ data: {
         userId,
@@ -214,10 +281,25 @@ export class Operations {
   }
 
   async deleteJob(tx: Prisma.TransactionClient, userId: string, id: string) {
-    const job = await tx.job.findFirst({ where: { id, userId }, include: { inventory: true } });
+    const job = await tx.job.findFirst({ where: { id, userId }, include: { inventory: true, payments: true } });
     if (!job) throw new ApiError(404, 'Job not found');
+    if (job.payments.length) throw new ApiError(409, 'This job has payments recorded, so it stays in your books. Cancel it instead of deleting it.');
     if (job.stockTracked && completed(job.status)) await this.adjustStock(tx, userId, new Map(job.inventory.map(link => [link.inventoryItemId, -link.quantityUsed])), job.id);
     await tx.job.delete({ where: { id, userId } });
+    return { success: true };
+  }
+
+  /** "Deleting" a part hides it and writes its units off; its movement history stays. */
+  async archiveInventory(tx: Prisma.TransactionClient, userId: string, id: string) {
+    const item = await tx.inventoryItem.findFirst({ where: { id, userId, archivedAt: null } });
+    if (!item) throw new ApiError(404, 'Item not found');
+    if (await tx.jobInventory.count({ where: { inventoryItemId: id, job: { status: { in: ['scheduled', 'in_progress'] } } } })) {
+      throw new ApiError(409, 'An open job uses this part. Finish that job or take the part off it first.');
+    }
+    await tx.inventoryItem.update({ where: { id, userId, version: item.version }, data: { archivedAt: new Date(), quantity: 0, version: { increment: 1 } } });
+    if (item.quantity > 0) {
+      await tx.inventoryMovement.create({ data: { userId, inventoryItemId: id, type: 'removed', delta: -item.quantity, quantityBefore: item.quantity, quantityAfter: 0, reason: 'Part deleted' } });
+    }
     return { success: true };
   }
 
@@ -245,12 +327,17 @@ export class Operations {
       if (!quantity) throw new ApiError(400, 'Invoice quantities must be positive');
       const cost = number(item.price, 'Unit cost');
       const name = text(item.description, 'Item description', true)!;
-      const candidates = await tx.inventoryItem.findMany({ where: { userId }, select: { id: true, sku: true } });
-      const matches = candidates.filter(candidate => candidate.sku?.trim().toUpperCase() === sku);
+      const candidates = await tx.inventoryItem.findMany({ where: { userId }, select: { id: true, sku: true, archivedAt: true } });
+      const sameSku = candidates.filter(candidate => candidate.sku?.trim().toUpperCase() === sku);
+      let matches = sameSku.filter(candidate => !candidate.archivedAt);
+      // Restocking a deleted part brings it back, history and all.
+      if (!matches.length) matches = sameSku.sort((a, b) => b.archivedAt!.getTime() - a.archivedAt!.getTime()).slice(0, 1);
       if (matches.length > 1) throw new ApiError(409, `Resolve duplicate SKU ${sku} before importing`);
       const existing = matches[0];
       const updated = existing
-        ? await tx.inventoryItem.update({ where: { id: existing.id, userId }, data: { quantity: { increment: quantity }, version: { increment: 1 } } })
+        // The latest purchase price becomes the part's cost; jobs already saved keep the cost they were given.
+        // A zero-priced line (free replacement) leaves the cost alone.
+        ? await tx.inventoryItem.update({ where: { id: existing.id, userId }, data: { quantity: { increment: quantity }, archivedAt: null, ...(cost > 0 ? { cost } : {}), version: { increment: 1 } } })
         : await tx.inventoryItem.create({ data: { userId, sku, itemName: name, quantity, cost, supplier: text(item.supplier, 'Supplier'), category: text(item.category, 'Category'), lowStockThreshold: 3 } });
       await tx.inventoryMovement.create({ data: {
         userId,

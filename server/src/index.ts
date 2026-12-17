@@ -9,7 +9,7 @@ import jwt from 'jsonwebtoken';
 import multer from 'multer';
 import path from 'path';
 import fs from 'fs';
-import { Operations } from './operations';
+import { Operations, jobInclude } from './operations';
 import { ApiError, object, text, fields } from './validation';
 import { createInvoiceRoutes } from './routes/invoice';
 
@@ -123,7 +123,7 @@ app.post('/api/upload', authMiddleware, upload.single('image'), (req, res) => {
 });
 app.use('/api/invoice', authMiddleware, createInvoiceRoutes(prisma, operations, emitChange));
 
-app.get('/api/inventory', authMiddleware, asyncRoute(async (req, res) => res.json(await prisma.inventoryItem.findMany({ where: { userId: req.userId }, orderBy: { createdAt: 'desc' } }))));
+app.get('/api/inventory', authMiddleware, asyncRoute(async (req, res) => res.json(await prisma.inventoryItem.findMany({ where: { userId: req.userId, archivedAt: null }, orderBy: { createdAt: 'desc' } }))));
 app.get('/api/inventory-movements', authMiddleware, asyncRoute(async (req, res) => {
   const itemId = typeof req.query.itemId === 'string' ? req.query.itemId : undefined;
   res.json(await prisma.inventoryMovement.findMany({
@@ -133,8 +133,8 @@ app.get('/api/inventory-movements', authMiddleware, asyncRoute(async (req, res) 
     take: 50,
   }));
 }));
-app.get('/api/customers', authMiddleware, asyncRoute(async (req, res) => res.json(await prisma.customer.findMany({ where: { userId: req.userId }, include: { jobs: true }, orderBy: { createdAt: 'desc' } }))));
-app.get('/api/jobs', authMiddleware, asyncRoute(async (req, res) => res.json(await prisma.job.findMany({ where: { userId: req.userId }, include: { customer: true, inventory: { include: { inventoryItem: true } } }, orderBy: { createdAt: 'desc' } }))));
+app.get('/api/customers', authMiddleware, asyncRoute(async (req, res) => res.json(await prisma.customer.findMany({ where: { userId: req.userId }, include: { jobs: { include: { payments: true } } }, orderBy: { createdAt: 'desc' } }))));
+app.get('/api/jobs', authMiddleware, asyncRoute(async (req, res) => res.json(await prisma.job.findMany({ where: { userId: req.userId }, include: jobInclude, orderBy: { createdAt: 'desc' } }))));
 app.get('/api/subscription', authMiddleware, asyncRoute(async (req, res) => res.json(await prisma.subscription.findUnique({ where: { userId: req.userId } }))));
 
 const mutation = (fn: (tx: Parameters<Parameters<Operations['mutate']>[4]>[0], userId: string, req: AuthRequest) => Promise<unknown>, channels: string[]) => asyncRoute(async (req, res) => {
@@ -147,19 +147,14 @@ app.post('/api/inventory/bulk', authMiddleware, mutation((tx, uid, req) => opera
 app.post('/api/inventory', authMiddleware, mutation((tx, uid, req) => operations.saveInventory(tx, uid, req.body), ['inventory:changed']));
 app.put('/api/inventory/:id', authMiddleware, mutation((tx, uid, req) => operations.saveInventory(tx, uid, req.body, String(req.params.id)), ['inventory:changed']));
 app.post('/api/inventory/:id/adjust', authMiddleware, mutation((tx, uid, req) => operations.adjustInventory(tx, uid, String(req.params.id), req.body), ['inventory:changed']));
-app.delete('/api/inventory/:id', authMiddleware, mutation(async (tx, uid, req) => {
-  const id = String(req.params.id);
-  const item = await tx.inventoryItem.findFirst({ where: { id, userId: uid } });
-  if (!item) throw new ApiError(404, 'Item not found');
-  if (await tx.jobInventory.count({ where: { inventoryItemId: id } })) throw new ApiError(409, 'This item is used by a job. Keep it with a zero count to preserve job history.');
-  await tx.inventoryItem.delete({ where: { id, userId: uid } });
-  return { success: true };
-}, ['inventory:changed']));
+app.delete('/api/inventory/:id', authMiddleware, mutation((tx, uid, req) => operations.archiveInventory(tx, uid, String(req.params.id)), ['inventory:changed']));
 app.post('/api/customers', authMiddleware, mutation((tx, uid, req) => operations.saveCustomer(tx, uid, req.body), ['customers:changed']));
 app.put('/api/customers/:id', authMiddleware, mutation((tx, uid, req) => operations.saveCustomer(tx, uid, req.body, String(req.params.id)), ['customers:changed']));
 app.delete('/api/customers/:id', authMiddleware, mutation(async (tx, uid, req) => { await tx.customer.delete({ where: { id: String(req.params.id), userId: uid } }); return { success: true }; }, ['customers:changed', 'jobs:changed']));
 app.post('/api/jobs', authMiddleware, mutation((tx, uid, req) => operations.saveJob(tx, uid, req.body), ['jobs:changed', 'inventory:changed', 'customers:changed']));
 app.put('/api/jobs/:id', authMiddleware, mutation((tx, uid, req) => operations.saveJob(tx, uid, req.body, String(req.params.id)), ['jobs:changed', 'inventory:changed', 'customers:changed']));
+app.post('/api/jobs/:id/payments', authMiddleware, mutation((tx, uid, req) => operations.addPayment(tx, uid, String(req.params.id), req.body), ['jobs:changed', 'customers:changed']));
+app.delete('/api/jobs/:id/payments/:paymentId', authMiddleware, mutation((tx, uid, req) => operations.removePayment(tx, uid, String(req.params.id), String(req.params.paymentId), req.body ?? {}), ['jobs:changed', 'customers:changed']));
 app.delete('/api/jobs/:id', authMiddleware, mutation((tx, uid, req) => operations.deleteJob(tx, uid, String(req.params.id)), ['jobs:changed', 'inventory:changed', 'customers:changed']));
 
 const clientDist = path.resolve(__dirname, '../../dist');

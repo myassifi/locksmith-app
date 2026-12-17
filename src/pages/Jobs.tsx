@@ -1,95 +1,96 @@
-import { useState, useEffect, useRef } from 'react';
+import { useState, useEffect, useRef, useMemo, useCallback } from 'react';
 import { ReceiptDialog } from '@/components/ReceiptDialog';
-import { Plus, Search, Edit, Trash2, Calendar, DollarSign, Phone, MapPin, Navigation, Package, TrendingUp, Target, Briefcase, Clock, CheckCircle, AlertCircle, ArrowUpDown, MessageSquare } from 'lucide-react';
+import { Plus, Search, ArrowUpDown, CalendarIcon } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
-import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
-import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogTrigger } from '@/components/ui/dialog';
+import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from '@/components/ui/dialog';
 import { Label } from '@/components/ui/label';
 import { Textarea } from '@/components/ui/textarea';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
-import { Badge } from '@/components/ui/badge';
 import { Calendar as CalendarComponent } from '@/components/ui/calendar';
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover';
-
+import { Skeleton } from '@/components/ui/skeleton';
 import { api } from '@/integrations/api/client';
 import { toast } from '@/hooks/use-toast';
-import { format, startOfWeek, endOfWeek, isWithinInterval, parseISO, isValid, startOfDay, endOfDay } from 'date-fns';
-import { cn } from '@/lib/utils';
-import { CalendarIcon } from 'lucide-react';
+import { format, startOfWeek, endOfWeek, isWithinInterval, isValid, startOfDay, endOfDay } from 'date-fns';
+import { toJobDay } from '@/lib/format';
 import { InventorySelector } from '@/components/InventorySelector';
 import { useAuth } from '@/hooks/useAuth';
-import { useSearchParams, useNavigate } from 'react-router-dom';
+import { useNavigate, useSearchParams } from 'react-router-dom';
 import { useJobsSocket } from '@/hooks/useSocket';
-
-interface Job {
-  id: string;
-  version: number;
-  stock_tracked: boolean;
-  customer_id: string;
-  job_type: string;
-  vehicle_lock_details?: string;
-  vehicle_year?: string;
-  price: number;
-  miles?: number;
-  material_cost?: number;
-  profit_margin?: number;
-  total_cost?: number;
-  job_date: string;
-  status: string;
-  notes?: string;
-  created_at: string;
-  updated_at?: string;
-  customers?: {
-    name: string;
-    phone?: string;
-    address?: string;
-  };
-  job_inventory?: JobInventoryItem[];
-}
-
-interface JobInventoryItem {
-  inventory_id: string;
-  quantity_used: number;
-  unit_cost?: number;
-  total_cost?: number;
-  inventory?: {
-    id: string;
-    key_type: string;
-    sku: string;
-    quantity: number;
-    cost?: number;
-    category?: string;
-    brand?: string;
-  };
-}
+import { PageShell } from '@/components/mobile/PageShell';
+import { useConfirm } from '@/components/ConfirmDialog';
+import { clearDraft, loadDraft, saveDraft } from '@/lib/drafts';
+import { JobCard } from '@/components/jobs/JobCard';
+import { PaymentDialog } from '@/components/jobs/PaymentDialog';
+import { RescheduleDialog } from '@/components/jobs/RescheduleDialog';
+import { formatCurrency } from '@/lib/format';
+import { useCompleteJob } from '@/components/jobs/useCompleteJob';
+import {
+  appointmentAt,
+  balanceDue,
+  formatJobType,
+  jobRef,
+  methodLabel,
+  outstanding,
+  paidAmount,
+  paymentStatusLabel,
+  isDone,
+  isOpen,
+  jobDay,
+  jobTypes,
+  mapApiJob,
+  partName,
+  statusOptions,
+  vehicleLine,
+  type Job,
+  type JobPart,
+} from '@/lib/jobs';
 
 interface Customer {
   id: string;
   name: string;
+  phone?: string;
 }
 
-const jobTypes = [
-  { value: 'spare_key', label: 'Spare Key' },
-  { value: 'all_keys_lost', label: 'All Keys Lost' },
-  { value: 'car_unlock', label: 'Car Unlock' },
-  { value: 'smart_key_programming', label: 'Smart Key Programming' },
-  { value: 'house_rekey', label: 'House Rekey' },
-  { value: 'lock_repair', label: 'Lock Repair' },
-  { value: 'lock_installation', label: 'Lock Installation' },
-  { value: 'other', label: 'Other' }
+const vehicleMakes = [
+  'Acura', 'Audi', 'BMW', 'Buick', 'Cadillac', 'Chevrolet', 'Chrysler', 'Dodge', 'Ford', 'GMC', 'Honda', 'Hyundai',
+  'Infiniti', 'Jeep', 'Kia', 'Lexus', 'Lincoln', 'Mazda', 'Mercedes', 'Mitsubishi', 'Nissan', 'Ram', 'Subaru',
+  'Tesla', 'Toyota', 'Volkswagen', 'Volvo',
 ];
 
-const statusOptions = [
-  { value: 'pending', label: 'Pending' },
-  { value: 'in_progress', label: 'In Progress' },
-  { value: 'completed', label: 'Completed' },
-  { value: 'cancelled', label: 'Cancelled' }
-];
+const emptyForm = () => ({
+  customer_id: '',
+  job_type: '',
+  vehicle_make: '',
+  vehicle_model: '',
+  vehicle_year: '',
+  price: '',
+  miles: '',
+  job_date: format(new Date(), 'yyyy-MM-dd'),
+  appointment_time: '',
+  status: 'scheduled',
+  notes: '',
+});
+
+type JobForm = ReturnType<typeof emptyForm>;
+
+
+/** Splits "Toyota Camry" into make and model when the first word is a known make. */
+function splitVehicle(details: string) {
+  const text = (details || '').trim();
+  const [first, ...rest] = text.split(/\s+/);
+  const make = vehicleMakes.find((m) => m.toLowerCase() === (first || '').toLowerCase());
+  return make ? { make, model: rest.join(' ') } : { make: '', model: text };
+}
+
+type StatusView = 'all' | 'open' | 'scheduled' | 'in_progress' | 'completed' | 'cancelled';
+type PayView = 'all' | 'unpaid' | 'partial' | 'paid';
+type SortBy = 'today-first' | 'date-new' | 'date-old' | 'created' | 'price-high' | 'price-low' | 'status';
+const statusOrder: Record<string, number> = { in_progress: 0, scheduled: 1, completed: 2, cancelled: 3 };
 
 export default function Jobs() {
   const { user } = useAuth();
-  const navigate = useNavigate();
   const saveRef = useRef(false);
   const [saving, setSaving] = useState(false);
   const [jobs, setJobs] = useState<Job[]>([]);
@@ -98,131 +99,48 @@ export default function Jobs() {
   const [customerSelectSearch, setCustomerSelectSearch] = useState('');
   const [searchTerm, setSearchTerm] = useState('');
   const [loading, setLoading] = useState(true);
-  const [sortBy, setSortBy] = useState<'date-new' | 'date-old' | 'price-high' | 'price-low' | 'customer'>('date-new');
-  const [dateFilter, setDateFilter] = useState<'all' | 'today' | 'week' | 'month'>('all');
-  const [receiptDialogOpen, setReceiptDialogOpen] = useState(false);
-  const [selectedJobForReceipt, setSelectedJobForReceipt] = useState<Job | null>(null);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [sortBy, setSortBy] = useState<SortBy>('today-first');
+  const [paymentJob, setPaymentJob] = useState<Job | null>(null);
+  const [rescheduleJob, setRescheduleJob] = useState<Job | null>(null);
+  const navigate = useNavigate();
+  // W2: where a new job was started from, so saving returns there; and the card to highlight.
+  const returnTo = useRef<string | null>(null);
+  const [highlightId, setHighlightId] = useState<string | null>(null);
+  const [newCustomerOpen, setNewCustomerOpen] = useState(false);
+  const [newCustomer, setNewCustomer] = useState({ name: '', phone: '' });
+  const [creatingCustomer, setCreatingCustomer] = useState(false);
+  const [pendingCustomerId, setPendingCustomerId] = useState<string | null>(null);
+  useEffect(() => {
+    if (!pendingCustomerId || !customers.some((c) => c.id === pendingCustomerId)) return;
+    setFormData((prev) => ({ ...prev, customer_id: pendingCustomerId }));
+    setPendingCustomerId(null);
+  }, [pendingCustomerId, customers]);
+  const [receiptJob, setReceiptJob] = useState<Job | null>(null);
   const [dialogOpen, setDialogOpen] = useState(false);
   const [editingJob, setEditingJob] = useState<Job | null>(null);
-  const [selectedDate, setSelectedDate] = useState<Date>(new Date());
-  const [selectedInventory, setSelectedInventory] = useState<JobInventoryItem[]>([]);
-  const [formData, setFormData] = useState({
-    customer_id: '',
-    job_type: '',
-    vehicle_lock_details: '',
-    vehicle_year: '',
-    price: '',
-    miles: '',
-    job_date: format(new Date(), 'yyyy-MM-dd'),
-    status: 'pending',
-    notes: ''
-  });
+  const [selectedInventory, setSelectedInventory] = useState<JobPart[]>([]);
+  const [formData, setFormData] = useState<JobForm>(emptyForm);
+  const snapshot = useRef('');
+  const { confirm, dialog: confirmDialog } = useConfirm();
 
-  useEffect(() => {
-    loadJobs();
-    loadCustomers();
-
-    const handleOpenAdd = () => {
-      resetForm();
-      setDialogOpen(true);
-    };
-
-    window.addEventListener('openAddJob', handleOpenAdd);
-    return () => window.removeEventListener('openAddJob', handleOpenAdd);
-  }, []);
-
-  useEffect(() => {
-    const handleAppRefresh = () => {
-      loadJobs();
-      loadCustomers();
-    };
-
-    window.addEventListener('app:refresh', handleAppRefresh);
-    return () => window.removeEventListener('app:refresh', handleAppRefresh);
-  }, []);
-
-  // Realtime updates for jobs via Socket.IO
-  useJobsSocket(() => {
-    loadJobs();
-  });
-
-  useEffect(() => {
-    const newParam = searchParams.get('new');
-    if (newParam === 'true' || newParam === '1') {
-      const customerId = searchParams.get('customerId') || searchParams.get('customer');
-      resetForm();
-      if (customerId) {
-        setFormData((prev) => ({ ...prev, customer_id: customerId }));
-      }
-      setDialogOpen(true);
-
-      // Clear params after opening
-      const nextParams = new URLSearchParams(searchParams);
-      nextParams.delete('new');
-      nextParams.delete('customerId');
-      nextParams.delete('customer');
-      setSearchParams(nextParams, { replace: true });
-    }
-  }, [searchParams]);
-
-  const loadJobs = async () => {
+  const loadJobs = useCallback(async () => {
     try {
       const data = await api.getJobs();
-
-      const mapped: Job[] = (data || []).map((job: any) => ({
-        id: job.id,
-        version: job.version,
-        stock_tracked: job.stockTracked,
-        customer_id: job.customerId,
-        job_type: job.jobType,
-        vehicle_lock_details: job.vehicleDetails || '',
-        vehicle_year: job.vehicleYear || '',
-        job_inventory: (job.inventory || []).map((link: { inventoryItemId: string; quantityUsed: number; unitCost: number; inventoryItem?: { id: string; cost?: number; keyType: string; sku?: string; quantity: number } }) => ({
-          inventory_id: link.inventoryItemId,
-          quantity_used: link.quantityUsed,
-          unit_cost: job.stockTracked ? link.unitCost : link.inventoryItem?.cost ?? 0,
-          total_cost: (job.stockTracked ? link.unitCost : link.inventoryItem?.cost ?? 0) * link.quantityUsed,
-          inventory: link.inventoryItem ? { ...link.inventoryItem, key_type: link.inventoryItem.keyType, sku: link.inventoryItem.sku || '' } : undefined,
-        })),
-        price: job.price ?? 0,
-        miles: job.miles ?? 0,
-        material_cost: job.materialCost ?? 0,
-        profit_margin: undefined,
-        total_cost: undefined,
-        job_date: job.jobDate,
-        status: job.status,
-        notes: job.notes || '',
-        created_at: job.createdAt,
-        updated_at: job.updatedAt || job.createdAt,
-        customers: job.customer
-          ? {
-              name: job.customer.name,
-              phone: job.customer.phone || undefined,
-              address: job.customer.address || undefined,
-            }
-          : undefined,
-      }));
-
-      setJobs(mapped);
+      setJobs((data || []).map(mapApiJob));
+      setLoadError(null);
     } catch (error) {
       console.error('Error loading jobs:', error);
-      toast({
-        title: "Error",
-        description: "Failed to load jobs",
-        variant: "destructive",
-      });
+      setLoadError(error instanceof Error ? error.message : 'Unable to load jobs.');
     } finally {
       setLoading(false);
     }
-  };
+  }, []);
 
   const loadCustomers = async () => {
     try {
       const data = await api.getCustomers();
-      const mapped: Customer[] = (data || []).map((customer: any) => ({
-        id: customer.id,
-        name: customer.name,
-      }));
+      const mapped: Customer[] = (data || []).map((c: any) => ({ id: c.id, name: c.name, phone: c.phone || undefined }));
       mapped.sort((a, b) => (a.name || '').localeCompare(b.name || '', undefined, { sensitivity: 'base' }));
       setCustomers(mapped);
     } catch (error) {
@@ -230,69 +148,182 @@ export default function Jobs() {
     }
   };
 
-  const handleSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (saveRef.current) return;
-    
-    if (!user) {
-      toast({
-        title: "Error",
-        description: "You must be logged in to manage jobs",
-        variant: "destructive",
+  // Undo has to stay reachable, so the receipt waits on the job card rather than opening over the toast.
+  const { complete, completeDialog } = useCompleteJob(() => void loadJobs());
+
+  const formState = () => JSON.stringify({ formData, parts: selectedInventory.map((p) => [p.inventory_id, p.quantity_used]) });
+  const isDirty = dialogOpen && snapshot.current !== '' && formState() !== snapshot.current;
+
+  // Keep a new job's draft through an accidental close or a phone call.
+  useEffect(() => {
+    if (!dialogOpen || editingJob || !isDirty) return;
+    saveDraft(user?.id, { formData, selectedInventory });
+  }, [dialogOpen, editingJob, isDirty, formData, selectedInventory]);
+
+  const openNewJob = (preset?: Partial<JobForm>) => {
+    setEditingJob(null);
+    let next = { ...emptyForm(), ...preset };
+    let parts: JobPart[] = [];
+    const saved = loadDraft<{ formData: Partial<JobForm>; selectedInventory?: JobPart[] }>(user?.id);
+    if (saved) {
+      next = { ...next, ...saved.formData, ...preset };
+      parts = saved.selectedInventory || [];
+      toast({ title: 'Draft restored', description: 'Your unsaved job is back where you left it.' });
+    }
+    setFormData(next);
+    setSelectedInventory(parts);
+    setNewCustomerOpen(false);
+    snapshot.current = JSON.stringify({ formData: emptyForm(), parts: [] });
+    setDialogOpen(true);
+  };
+
+  const closeDialog = async () => {
+    if (saving) return;
+    if (isDirty) {
+      const discard = await confirm({
+        title: editingJob ? 'Discard your changes to this job?' : 'Discard this new job?',
+        description: editingJob ? 'The job keeps its last saved details.' : 'What you typed will be lost.',
+        confirmLabel: 'Discard',
+        cancelLabel: 'Keep editing',
+        destructive: true,
       });
+      if (!discard) return;
+    }
+    if (!editingJob) clearDraft(user?.id);
+    setDialogOpen(false);
+    setEditingJob(null);
+    snapshot.current = '';
+    if (returnTo.current) {
+      const back = returnTo.current;
+      returnTo.current = null;
+      navigate(back);
+    }
+  };
+
+  // The highlight on a just-added job fades after a moment.
+  useEffect(() => {
+    if (!highlightId) return;
+    const t = window.setTimeout(() => setHighlightId(null), 2500);
+    return () => window.clearTimeout(t);
+  }, [highlightId]);
+
+  // W5: add a customer without leaving the job form; the job keeps everything typed so far.
+  const createCustomerInline = async () => {
+    const name = newCustomer.name.trim();
+    if (!name) {
+      toast({ title: 'Enter a name', description: "The customer needs at least a name.", variant: 'destructive' });
       return;
     }
-    
+    setCreatingCustomer(true);
+    try {
+      const created = await api.createCustomer({ name, phone: newCustomer.phone.trim() || undefined });
+      setCustomers((prev) => [...prev, { id: created.id, name: created.name }].sort((x, y) => x.name.localeCompare(y.name, undefined, { sensitivity: 'base' })));
+      // Select it once its option exists; setting both in one render lets the dropdown reset it.
+      setPendingCustomerId(created.id);
+      setNewCustomer({ name: '', phone: '' });
+      setNewCustomerOpen(false);
+      toast({ title: 'Customer added', description: name });
+    } catch (error) {
+      toast({ title: "Couldn't add the customer", description: error instanceof Error ? error.message : 'Try again.', variant: 'destructive' });
+    } finally {
+      setCreatingCustomer(false);
+    }
+  };
+
+  useEffect(() => {
+    void loadJobs();
+    void loadCustomers();
+    const handleOpenAdd = () => openNewJob();
+    const handleAppRefresh = () => { void loadJobs(); void loadCustomers(); };
+    window.addEventListener('openAddJob', handleOpenAdd);
+    window.addEventListener('app:refresh', handleAppRefresh);
+    return () => {
+      window.removeEventListener('openAddJob', handleOpenAdd);
+      window.removeEventListener('app:refresh', handleAppRefresh);
+    };
+  }, []);
+
+  useJobsSocket(() => { void loadJobs(); });
+
+  // ?new=1&customerId=… opens a new job; ?q=… fills the search; ?job=<id> opens that job.
+  useEffect(() => {
+    const next = new URLSearchParams(searchParams);
+    let changed = false;
+    const newParam = searchParams.get('new');
+    if (newParam === 'true' || newParam === '1') {
+      const customerId = searchParams.get('customerId') || searchParams.get('customer');
+      returnTo.current = searchParams.get('from') === 'today' ? '/' : null;
+      openNewJob(customerId ? { customer_id: customerId } : undefined);
+      ['new', 'customerId', 'customer', 'from'].forEach((k) => next.delete(k));
+      changed = true;
+    }
+    const q = searchParams.get('q');
+    if (q !== null) {
+      setSearchTerm(q);
+      next.delete('q');
+      changed = true;
+    }
+    const jobId = searchParams.get('job');
+    if (jobId && !loading) {
+      const target = jobs.find((j) => j.id === jobId);
+      if (target) handleEdit(target);
+      else toast({ title: 'Job not found', description: 'It may have been deleted.', variant: 'destructive' });
+      next.delete('job');
+      changed = true;
+    }
+    if (changed) setSearchParams(next, { replace: true });
+  }, [searchParams, loading, jobs]);
+
+  const vehicleDetails = `${formData.vehicle_make} ${formData.vehicle_model}`.trim();
+
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (saveRef.current || !user) return;
+    if (!formData.job_type) {
+      toast({ title: 'Choose a job type', description: 'Pick what kind of work this was.', variant: 'destructive' });
+      return;
+    }
     saveRef.current = true;
     setSaving(true);
     try {
-      const materialCost = selectedInventory.reduce(
-        (sum, item) => sum + (item.total_cost || 0),
-        0
-      );
-
-      const jobPayload: any = {
-        customerId: formData.customer_id,
+      const payload = {
+        customerId: formData.customer_id || null,
         jobType: formData.job_type,
-        vehicleDetails: formData.vehicle_lock_details || null,
+        vehicleDetails: vehicleDetails || null,
         vehicleYear: formData.vehicle_year || null,
         price: formData.price ? parseFloat(formData.price) : 0,
         miles: formData.miles ? parseFloat(formData.miles) : 0,
-        status: formData.status as any,
+        status: formData.status,
         jobDate: formData.job_date,
+        appointmentTime: formData.appointment_time || null,
         notes: formData.notes || '',
-        materialCost,
+        inventory: selectedInventory.map((item) => ({ inventoryItemId: item.inventory_id, quantityUsed: item.quantity_used })),
       };
-
-      const inventoryPayload = selectedInventory.map((item) => ({
-        inventoryItemId: item.inventory_id,
-        quantityUsed: item.quantity_used,
-      }));
-
       if (editingJob) {
-        await api.updateJob(editingJob.id, {
-          ...jobPayload,
-          expectedVersion: editingJob.version,
-          inventory: inventoryPayload,
-        });
-        toast({ title: 'Success', description: 'Job updated successfully' });
+        await api.updateJob(editingJob.id, { ...payload, expectedVersion: editingJob.version });
+        toast({ title: 'Job saved', description: vehicleDetails || formatJobType(formData.job_type) });
       } else {
-        await api.createJob({
-          ...jobPayload,
-          inventory: inventoryPayload,
-        });
-        toast({ title: 'Success', description: 'Job created successfully' });
+        const created = await api.createJob(payload);
+        clearDraft(user?.id);
+        toast({ title: 'Job added', description: vehicleDetails || formatJobType(formData.job_type) });
+        if (created?.id) setHighlightId(created.id);
       }
-      
-      loadJobs();
+      snapshot.current = '';
       setDialogOpen(false);
-      resetForm();
+      setEditingJob(null);
+      if (!editingJob && returnTo.current) {
+        const back = returnTo.current;
+        returnTo.current = null;
+        navigate(back);
+        return;
+      }
+      void loadJobs();
     } catch (error) {
       console.error('Error saving job:', error);
       toast({
-        title: "Error",
-        description: error instanceof Error ? error.message : "Failed to save job",
-        variant: "destructive",
+        title: "Couldn't save the job",
+        description: error instanceof Error ? error.message : 'Your entries are still here. Try again.',
+        variant: 'destructive',
       });
     } finally {
       saveRef.current = false;
@@ -300,837 +331,519 @@ export default function Jobs() {
     }
   };
 
-  const handleEdit = async (job: Job) => {
-    setEditingJob(job);
-    setFormData({
-      customer_id: job.customer_id,
+  const handleEdit = (job: Job) => {
+    const { make, model } = splitVehicle(job.vehicle_lock_details || '');
+    const next: JobForm = {
+      customer_id: job.customer_id || '',
       job_type: job.job_type,
-      vehicle_lock_details: job.vehicle_lock_details || '',
-      vehicle_year: (job as any).vehicle_year || '',
-      price: job.price ? job.price.toString() : '',
-      miles: job.miles ? job.miles.toString() : '',
-      job_date: job.job_date,
+      vehicle_make: make,
+      vehicle_model: model,
+      vehicle_year: job.vehicle_year || '',
+      price: job.price ? String(job.price) : '',
+      miles: job.miles ? String(job.miles) : '',
+      job_date: format(toJobDay(job.job_date), 'yyyy-MM-dd'),
+      appointment_time: job.appointment_time || '',
       status: job.status,
-      notes: job.notes || ''
-    });
-    setSelectedDate(new Date(job.job_date));
-
-    // Use inventory data already loaded with the job from the API
-    if (job.job_inventory && job.job_inventory.length > 0) {
-      setSelectedInventory(job.job_inventory);
-    } else {
-      setSelectedInventory([]);
-    }
-
+      notes: job.notes || '',
+    };
+    const parts = job.job_inventory ?? [];
+    setEditingJob(job);
+    setFormData(next);
+    setSelectedInventory(parts);
+    snapshot.current = JSON.stringify({ formData: next, parts: parts.map((p) => [p.inventory_id, p.quantity_used]) });
     setDialogOpen(true);
   };
 
-  const handleDelete = async (id: string) => {
-    if (!confirm('Are you sure you want to delete this job?')) return;
-    
-    try {
-      await api.deleteJob(id);
-
-      toast({ title: "Success", description: "Job deleted successfully" });
-      loadJobs();
-    } catch (error) {
-      console.error('Error deleting job:', error);
-      toast({
-        title: "Error",
-        description: "Failed to delete job",
-        variant: "destructive",
-      });
-    }
-  };
-
-  const resetForm = () => {
-    setFormData({
-      customer_id: '',
-      job_type: '',
-      vehicle_lock_details: '',
-      vehicle_year: '',
-      price: '',
-      miles: '',
-      job_date: format(new Date(), 'yyyy-MM-dd'),
-      status: 'pending',
-      notes: ''
+  const handleDelete = async (job: Job) => {
+    const what = vehicleLine(job) || formatJobType(job.job_type);
+    const restores = job.stock_tracked && isDone(job.status) && (job.job_inventory?.length ?? 0) > 0;
+    const ok = await confirm({
+      title: `Delete the ${what} job${job.customers?.name ? ` for ${job.customers.name}` : ''}?`,
+      description: restores
+        ? `Its parts go back into stock: ${job.job_inventory!.map((p) => `${p.quantity_used} × ${partName(p)}`).join(', ')}. This can't be undone.`
+        : "This can't be undone.",
+      confirmLabel: 'Delete job',
+      destructive: true,
     });
-    setSelectedDate(new Date());
-    setSelectedInventory([]);
-    setEditingJob(null);
-  };
-
-  const getStatusColor = (status: string) => {
-    switch (status) {
-      case 'completed': 
-        return 'bg-green-100 text-green-700 border border-green-200 font-medium dark:bg-green-500/15 dark:text-green-400 dark:border-green-500/30';
-      case 'in_progress': 
-        return 'bg-blue-100 text-blue-700 border border-blue-200 font-medium dark:bg-blue-500/15 dark:text-blue-400 dark:border-blue-500/30';
-      case 'paid': 
-        return 'bg-violet-100 text-violet-700 border border-violet-200 font-medium dark:bg-violet-500/15 dark:text-violet-400 dark:border-violet-500/30';
-      case 'pending':
-        return 'bg-amber-100 text-amber-700 border border-amber-200 font-medium dark:bg-amber-500/15 dark:text-amber-400 dark:border-amber-500/30';
-      case 'cancelled':
-        return 'bg-red-100 text-red-700 border border-red-200 font-medium dark:bg-red-500/15 dark:text-red-400 dark:border-red-500/30';
-      default: 
-        return 'bg-slate-100 text-slate-700 border border-slate-200 font-medium dark:bg-slate-500/15 dark:text-slate-300 dark:border-slate-500/30';
+    if (!ok) return;
+    try {
+      await api.deleteJob(job.id);
+      toast({ title: 'Job deleted', description: restores ? 'Its parts are back in stock.' : what });
+      void loadJobs();
+    } catch (error) {
+      toast({ title: "Couldn't delete the job", description: error instanceof Error ? error.message : 'Try again.', variant: 'destructive' });
     }
   };
 
-  const getStatusIcon = (status: string) => {
-    switch (status) {
-      case 'completed': return '✅';
-      case 'in_progress': return '⏳';
-      case 'paid': return '💰';
-      case 'pending': return '⏱️';
-      case 'cancelled': return '❌';
-      default: return '📋';
+  const setStatus = async (job: Job, status: string, done: string) => {
+    try {
+      await api.updateJob(job.id, { expectedVersion: job.version, status });
+      toast({ title: done, description: vehicleLine(job) || formatJobType(job.job_type) });
+      void loadJobs();
+    } catch (error) {
+      toast({ title: "Couldn't update the job", description: error instanceof Error ? error.message : 'Try again.', variant: 'destructive' });
     }
   };
 
-  const handleCallCustomer = (phone: string) => {
-    if (phone) {
-      const normalized = phone.replace(/[^\d+]/g, '');
-      window.location.href = `tel:${normalized}`;
-    }
+  const cancelJob = async (job: Job) => {
+    const restores = job.stock_tracked && isDone(job.status) && (job.job_inventory?.length ?? 0) > 0;
+    const paid = paidAmount(job);
+    const ok = await confirm({
+      title: `Cancel ${jobRef(job)}?`,
+      description: [
+        restores ? 'Its parts go back into stock.' : 'Stock is not affected.',
+        paid > 0 ? `The ${formatCurrency(paid)} already paid stays on record; refund it separately and remove the payment.` : '',
+      ].join(' '),
+      confirmLabel: 'Cancel job',
+      cancelLabel: 'Keep job',
+      destructive: true,
+    });
+    if (ok) await setStatus(job, 'cancelled', 'Job cancelled');
   };
 
-  const handleSMSCustomer = (phone: string, customerName: string, jobType: string) => {
-    if (phone) {
-      const message = `Hi ${customerName}, this is regarding your ${jobType} service. `;
-      const normalized = phone.replace(/[^\d+]/g, '');
-      window.location.href = `sms:${normalized}${/iPhone|iPad|iPod/.test(navigator.userAgent) ? '&' : '?'}body=${encodeURIComponent(message)}`;
-    }
+  // Status view lives in the URL. Older links used ?status=pending|in_progress|completed.
+  const statusParam = searchParams.get('status');
+  const view: StatusView =
+    statusParam === 'open' || statusParam === 'scheduled' || statusParam === 'in_progress' || statusParam === 'completed' || statusParam === 'cancelled'
+      ? statusParam
+      : statusParam === 'pending' ? 'scheduled' : 'all';
+  const payParam = searchParams.get('pay');
+  const payView: PayView = payParam === 'unpaid' || payParam === 'partial' || payParam === 'paid' ? payParam : 'all';
+  const setParam = (key: 'status' | 'pay', v: string) => {
+    const next = new URLSearchParams(searchParams);
+    if (v === 'all') next.delete(key); else next.set(key, v);
+    setSearchParams(next, { replace: true });
   };
-
-  const handleGetDirections = (address: string, customerName: string) => {
-    if (address) {
-      const encodedAddress = encodeURIComponent(`${address} ${customerName}`);
-      // Try to open in Google Maps app first, fallback to web
-      const googleMapsUrl = `https://www.google.com/maps/dir/?api=1&destination=${encodedAddress}`;
-      window.open(googleMapsUrl, '_blank');
-    }
+  const showOnly = (values: Record<string, string>) => {
+    setSearchTerm('');
+    setSearchParams(new URLSearchParams(values), { replace: true });
   };
+  const owedOnly = searchParams.get('owed') === '1';
+  const whenFilter = searchParams.get('when');
+  const fromFilter = searchParams.get('from');
+  const toFilter = searchParams.get('to');
+  const hasDateFilter = Boolean(whenFilter || fromFilter || toFilter || owedOnly);
 
-  const formatJobType = (type: string) => {
-    return jobTypes.find(jt => jt.value === type)?.label || type;
-  };
-
-  // Calculate stats
-  const totalJobs = jobs.length;
-  const pendingJobs = jobs.filter(j => j.status === 'pending').length;
-  const inProgressJobs = jobs.filter(j => j.status === 'in_progress').length;
-  const completedJobs = jobs.filter(j => j.status === 'completed').length;
-  const totalRevenue = jobs.filter(j => j.status === 'completed').reduce((sum, j) => sum + (Number(j.price) || 0), 0);
-  const avgJobValue = completedJobs > 0 ? totalRevenue / completedJobs : 0;
-
-  // URL-based filters from Dashboard
-  const statusFilter = searchParams.get('status'); // 'pending' | 'in_progress' | 'completed'
-  const whenFilter = searchParams.get('when'); // 'today' | 'week' | 'month' | 'all'
-  const fromFilter = searchParams.get('from'); // yyyy-MM-dd
-  const toFilter = searchParams.get('to'); // yyyy-MM-dd
-  const hasRangeFilter = Boolean(fromFilter || toFilter);
-
-  const filteredJobs = jobs.filter(job => {
-    const search = searchTerm.toLowerCase();
-    const matchesSearch = (
-      (job.customers?.name || '').toLowerCase().includes(search) ||
-      (job.job_type || '').toLowerCase().includes(search) ||
-      (job.vehicle_lock_details || '').toLowerCase().includes(search)
-    );
-
-    const matchesStatus = statusFilter ? job.status === statusFilter : true;
-
-    const getJobDate = (raw?: string) => {
-      const fallback = new Date(job.created_at);
-      if (!raw) return fallback;
-      const parsed = parseISO(raw);
-      return isValid(parsed) ? parsed : fallback;
+  const stats = useMemo(() => {
+    const now = new Date();
+    const inMonth = (value?: string | null) => {
+      if (!value) return false;
+      const d = new Date(value);
+      return d.getMonth() === now.getMonth() && d.getFullYear() === now.getFullYear();
     };
-
-    const rangeStart = fromFilter ? startOfDay(getJobDate(fromFilter)) : null;
-    const rangeEnd = (toFilter || fromFilter) ? endOfDay(getJobDate(toFilter || fromFilter || '')) : null;
-
-    const getWhenDate = () => {
-      const raw =
-        job.status === 'completed'
-          ? job.updated_at || job.job_date || job.created_at
-          : job.job_date || job.created_at;
-      return getJobDate(raw);
+    const owed = jobs.filter((j) => outstanding(j) > 0);
+    return {
+      today: jobs.filter((j) => j.status !== 'cancelled' && jobDay(j).toDateString() === now.toDateString()).length,
+      inProgress: jobs.filter((j) => j.status === 'in_progress').length,
+      owedCount: owed.length,
+      owed: owed.reduce((sum, j) => sum + Math.round(outstanding(j) * 100), 0) / 100,
+      // Revenue is what was earned on jobs completed this month; collected is money received this month.
+      revenue: jobs.filter((j) => isDone(j.status) && inMonth(j.completed_at)).reduce((sum, j) => sum + (Number(j.price) || 0), 0),
+      collected: jobs.flatMap((j) => j.payments).filter((p) => inMonth(p.paid_at)).reduce((sum, p) => sum + Math.round(p.amount * 100), 0) / 100,
     };
+  }, [jobs]);
 
-    let matchesWhen = true;
-    if (hasRangeFilter && rangeStart && rangeEnd) {
-      const d = getWhenDate();
-      matchesWhen = d >= rangeStart && d <= rangeEnd;
-    } else if (whenFilter === 'today') {
-      const d = getWhenDate();
-      const now = new Date();
-      matchesWhen = d.toDateString() === now.toDateString();
-    } else if (whenFilter === 'week') {
-      const d = getWhenDate();
-      const now = new Date();
-      matchesWhen = isWithinInterval(d, { start: startOfWeek(now), end: endOfWeek(now) });
-    } else if (whenFilter === 'month') {
-      const d = getWhenDate();
-      const now = new Date();
-      matchesWhen = d.getMonth() === now.getMonth() && d.getFullYear() === now.getFullYear();
-    } // 'all' or missing -> no extra filter
+  const filteredJobs = useMemo(() => {
+    const terms = searchTerm.trim().toLowerCase().split(/\s+/).filter(Boolean);
+    const digits = searchTerm.replace(/\D/g, '');
+    const phoneById = new Map(customers.map((c) => [c.id, (c.phone || '').replace(/\D/g, '')]));
+    const now = new Date();
+    const rangeStart = fromFilter ? startOfDay(toJobDay(fromFilter)) : null;
+    const rangeEnd = toFilter || fromFilter ? endOfDay(toJobDay(toFilter || fromFilter || '')) : null;
+    const when = (j: Job) => appointmentAt(j).getTime() || 0;
+    return jobs
+      .filter((job) => {
+        if (view === 'open' && !isOpen(job.status)) return false;
+        if (view !== 'all' && view !== 'open' && job.status !== view) return false;
+        if (payView !== 'all' && (job.status === 'cancelled' || job.payment_status !== payView || !(job.price > 0))) return false;
+        if (owedOnly && outstanding(job) <= 0) return false;
+        if (terms.length) {
+          const phone = phoneById.get(job.customer_id) || (job.customers?.phone || '').replace(/\D/g, '');
+          const text = [
+            jobRef(job), job.customers?.name, job.customers?.phone, formatJobType(job.job_type), vehicleLine(job), job.notes,
+            ...(job.job_inventory ?? []).flatMap((p) => [partName(p), p.inventory?.fcc_id, p.inventory?.sku, p.inventory?.key_type]),
+          ].join(' ').toLowerCase();
+          const phoneHit = digits.length >= 4 && phone.includes(digits);
+          if (!phoneHit && !terms.every((t) => text.includes(t))) return false;
+        }
+        const d = jobDay(job);
+        if (!isValid(d)) return true;
+        if (rangeStart && rangeEnd) return d >= rangeStart && d <= rangeEnd;
+        if (whenFilter === 'today') return d.toDateString() === now.toDateString();
+        if (whenFilter === 'week') return isWithinInterval(d, { start: startOfWeek(now), end: endOfWeek(now) });
+        if (whenFilter === 'month') return d.getMonth() === now.getMonth() && d.getFullYear() === now.getFullYear();
+        return true;
+      })
+      .sort((a, b) => {
+        const byWhen = when(b) - when(a) || new Date(b.created_at).getTime() - new Date(a.created_at).getTime();
+        switch (sortBy) {
+          case 'today-first': {
+            // Open jobs due today or overdue, then upcoming (soonest first), then finished (newest first).
+            const end = endOfDay(now).getTime();
+            const rank = (j: Job) => (isOpen(j.status) ? (jobDay(j).getTime() <= end ? 0 : 1) : 2);
+            const ra = rank(a);
+            const rb = rank(b);
+            if (ra !== rb) return ra - rb;
+            return ra === 2 ? byWhen : -byWhen;
+          }
+          case 'date-new': return byWhen;
+          case 'date-old': return -byWhen;
+          case 'created': return new Date(b.created_at).getTime() - new Date(a.created_at).getTime();
+          case 'price-high': return (Number(b.price) || 0) - (Number(a.price) || 0);
+          case 'price-low': return (Number(a.price) || 0) - (Number(b.price) || 0);
+          case 'status': return (statusOrder[a.status] ?? 9) - (statusOrder[b.status] ?? 9) || byWhen;
+          default: return byWhen;
+        }
+      });
+  }, [jobs, customers, view, payView, owedOnly, searchTerm, whenFilter, fromFilter, toFilter, sortBy]);
 
-    return matchesSearch && matchesStatus && matchesWhen;
-  }).sort((a, b) => {
-    // Apply sorting
-    switch (sortBy) {
-      case 'date-new':
-        return new Date(b.created_at).getTime() - new Date(a.created_at).getTime();
-      case 'date-old':
-        return new Date(a.created_at).getTime() - new Date(b.created_at).getTime();
-      case 'price-high':
-        return (Number(b.price) || 0) - (Number(a.price) || 0);
-      case 'price-low':
-        return (Number(a.price) || 0) - (Number(b.price) || 0);
-      case 'customer':
-        return (a.customers?.name || '').localeCompare(b.customers?.name || '');
-      default:
-        return 0;
-    }
-  });
-
-  if (loading) {
-    return (
-      <div className="space-y-6">
-        <h1 className="text-3xl font-bold">Jobs</h1>
-        <div className="animate-pulse space-y-4">
-          {[...Array(3)].map((_, i) => (
-            <Card key={i}>
-              <CardContent className="p-6">
-                <div className="h-4 bg-muted rounded w-1/3 mb-2"></div>
-                <div className="h-3 bg-muted rounded w-1/2"></div>
-              </CardContent>
-            </Card>
-          ))}
-        </div>
-      </div>
-    );
-  }
+  const selectedDate = toJobDay(formData.job_date);
 
   return (
-    <div className="space-y-6">
-      {/* Job Stats Cards */}
-      <div className="grid gap-4 md:grid-cols-3 lg:grid-cols-6">
-        <Card>
-          <CardHeader className="flex flex-row items-center justify-between space-y-0 pb-2">
-            <CardTitle className="text-sm font-medium">Total Jobs</CardTitle>
-            <Briefcase className="h-4 w-4 text-muted-foreground" />
-          </CardHeader>
-          <CardContent>
-            <div className="text-2xl font-bold">{totalJobs}</div>
-            <p className="text-xs text-muted-foreground">All jobs</p>
-          </CardContent>
-        </Card>
-
-        <Card className="border-amber-200 dark:border-amber-900">
-          <CardHeader className="flex flex-row items-center justify-between space-y-0 pb-2">
-            <CardTitle className="text-sm font-medium">Pending</CardTitle>
-            <AlertCircle className="h-4 w-4 text-amber-500" />
-          </CardHeader>
-          <CardContent>
-            <div className="text-2xl font-bold text-amber-600">{pendingJobs}</div>
-            <p className="text-xs text-muted-foreground">To start</p>
-          </CardContent>
-        </Card>
-
-        <Card className="border-blue-200 dark:border-blue-900">
-          <CardHeader className="flex flex-row items-center justify-between space-y-0 pb-2">
-            <CardTitle className="text-sm font-medium">In Progress</CardTitle>
-            <Clock className="h-4 w-4 text-blue-500" />
-          </CardHeader>
-          <CardContent>
-            <div className="text-2xl font-bold text-blue-600">{inProgressJobs}</div>
-            <p className="text-xs text-muted-foreground">Active</p>
-          </CardContent>
-        </Card>
-
-        <Card className="border-green-200 dark:border-green-900">
-          <CardHeader className="flex flex-row items-center justify-between space-y-0 pb-2">
-            <CardTitle className="text-sm font-medium">Completed</CardTitle>
-            <CheckCircle className="h-4 w-4 text-green-500" />
-          </CardHeader>
-          <CardContent>
-            <div className="text-2xl font-bold text-green-600">{completedJobs}</div>
-            <p className="text-xs text-muted-foreground">Finished</p>
-          </CardContent>
-        </Card>
-
-        <Card>
-          <CardHeader className="flex flex-row items-center justify-between space-y-0 pb-2">
-            <CardTitle className="text-sm font-medium">Total Revenue</CardTitle>
-            <DollarSign className="h-4 w-4 text-green-600" />
-          </CardHeader>
-          <CardContent>
-            <div className="text-2xl font-bold">${totalRevenue.toFixed(0)}</div>
-            <p className="text-xs text-muted-foreground">From completed</p>
-          </CardContent>
-        </Card>
-
-        <Card>
-          <CardHeader className="flex flex-row items-center justify-between space-y-0 pb-2">
-            <CardTitle className="text-sm font-medium">Avg Job Value</CardTitle>
-            <TrendingUp className="h-4 w-4 text-blue-600" />
-          </CardHeader>
-          <CardContent>
-            <div className="text-2xl font-bold">${avgJobValue.toFixed(0)}</div>
-            <p className="text-xs text-muted-foreground">Per job</p>
-          </CardContent>
-        </Card>
-      </div>
-
-      <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-4">
-        <h1 className="text-3xl font-bold text-primary">Jobs</h1>
-        
-        <Dialog open={dialogOpen} onOpenChange={(open) => {
-          setDialogOpen(open);
-          if (!open) resetForm();
-        }}>
-          <DialogTrigger asChild>
-            <Button className="gap-2">
-              <Plus className="h-4 w-4" />
-              Add Job
-            </Button>
-          </DialogTrigger>
-          <DialogContent className="sm:max-w-4xl max-h-[90vh] overflow-y-auto">
-            <DialogHeader>
-              <DialogTitle>
-                {editingJob ? 'Edit Job' : 'Add New Job'}
-              </DialogTitle>
-            </DialogHeader>
-            
-            <form onSubmit={handleSubmit} className="space-y-4">
-              <div>
-                <Label htmlFor="customer_id">Customer *</Label>
-                <Select
-                  value={formData.customer_id}
-                  onValueChange={(value) => setFormData({ ...formData, customer_id: value })}
-                  onOpenChange={(open) => {
-                    if (!open) setCustomerSelectSearch('');
-                  }}
-                  required
-                >
-                  <SelectTrigger>
-                    <SelectValue placeholder="Select customer" />
-                  </SelectTrigger>
-                  <SelectContent>
-                    <div className="p-2">
-                      <Input
-                        placeholder="Search customers..."
-                        value={customerSelectSearch}
-                        onChange={(e) => setCustomerSelectSearch(e.target.value)}
-                        onKeyDown={(e) => {
-                          e.stopPropagation();
-                          if (e.key === 'Enter') e.preventDefault();
-                        }}
-                      />
-                    </div>
-                    {customers
-                      .filter((customer) =>
-                        (customer.name || '').toLowerCase().includes(customerSelectSearch.toLowerCase())
-                      )
-                      .map(customer => (
-                      <SelectItem key={customer.id} value={customer.id}>
-                        {customer.name}
-                      </SelectItem>
-                    ))}
-                  </SelectContent>
-                </Select>
-              </div>
-
-              <div>
-                <Label htmlFor="job_type">Job Type *</Label>
-                <Select
-                  value={formData.job_type}
-                  onValueChange={(value) => setFormData({ ...formData, job_type: value })}
-                  required
-                >
-                  <SelectTrigger>
-                    <SelectValue placeholder="Select job type" />
-                  </SelectTrigger>
-                  <SelectContent>
-                    {jobTypes.map(type => (
-                      <SelectItem key={type.value} value={type.value}>
-                        {type.label}
-                      </SelectItem>
-                    ))}
-                  </SelectContent>
-                </Select>
-              </div>
-
-              <div className="grid grid-cols-2 gap-4">
-                <div>
-                  <Label htmlFor="vehicle_lock_details">Vehicle/Lock Details</Label>
-                  <Input
-                    id="vehicle_lock_details"
-                    value={formData.vehicle_lock_details}
-                    onChange={(e) => setFormData({ ...formData, vehicle_lock_details: e.target.value })}
-                    placeholder="e.g., Honda Civic, Front door lock"
-                  />
-                </div>
-                
-                <div>
-                  <Label htmlFor="vehicle_year">Vehicle Year</Label>
-                  <Select
-                    value={formData.vehicle_year}
-                    onValueChange={(value) => setFormData({ ...formData, vehicle_year: value })}
-                  >
-                    <SelectTrigger>
-                      <SelectValue placeholder="Select year" />
-                    </SelectTrigger>
-                    <SelectContent>
-                      {Array.from({ length: new Date().getFullYear() - 1994 }, (_, i) => {
-                        const year = new Date().getFullYear() + 1 - i;
-                        return (
-                          <SelectItem key={year} value={year.toString()}>
-                            {year}
-                          </SelectItem>
-                        );
-                      })}
-                    </SelectContent>
-                  </Select>
-                </div>
-              </div>
-
-              <div className="grid grid-cols-2 gap-4">
-                <div>
-                  <Label htmlFor="price">Price</Label>
-                  <Input
-                    id="price"
-                    type="number"
-                    step="0.01"
-                    value={formData.price}
-                    onChange={(e) => setFormData({ ...formData, price: e.target.value })}
-                    placeholder="0.00"
-                  />
-                </div>
-
-                <div>
-                  <Label htmlFor="miles">Miles</Label>
-                  <Input
-                    id="miles"
-                    type="number"
-                    step="0.1"
-                    inputMode="decimal"
-                    value={formData.miles}
-                    onChange={(e) => setFormData({ ...formData, miles: e.target.value })}
-                    placeholder="0"
-                  />
-                </div>
-
-                <div>
-                  <Label htmlFor="status">Status</Label>
-                  <Select
-                    value={formData.status}
-                    onValueChange={(value) => setFormData({ ...formData, status: value })}
-                  >
-                    <SelectTrigger>
-                      <SelectValue />
-                    </SelectTrigger>
-                    <SelectContent>
-                      {statusOptions.map(status => (
-                        <SelectItem key={status.value} value={status.value}>
-                          {status.label}
-                        </SelectItem>
-                      ))}
-                    </SelectContent>
-                  </Select>
-                </div>
-              </div>
-
-              <div>
-                <Label>Job Date</Label>
-                <Popover>
-                  <PopoverTrigger asChild>
-                    <Button
-                      variant="outline"
-                      className={cn(
-                        "w-full justify-start text-left font-normal",
-                        !selectedDate && "text-muted-foreground"
-                      )}
-                    >
-                      <CalendarIcon className="mr-2 h-4 w-4" />
-                      {selectedDate ? format(selectedDate, "PPP") : "Pick a date"}
-                    </Button>
-                  </PopoverTrigger>
-                  <PopoverContent className="w-auto p-0" align="start">
-                    <CalendarComponent
-                      mode="single"
-                      selected={selectedDate}
-                      onSelect={(date) => {
-                        if (date) {
-                          setSelectedDate(date);
-                          setFormData({ ...formData, job_date: format(date, 'yyyy-MM-dd') });
-                        }
-                      }}
-                      initialFocus
-                      className="p-3 pointer-events-auto"
-                    />
-                  </PopoverContent>
-                </Popover>
-              </div>
-
-              <div>
-                <Label htmlFor="notes">Notes</Label>
-                <Textarea
-                  id="notes"
-                  value={formData.notes}
-                  onChange={(e) => setFormData({ ...formData, notes: e.target.value })}
-                  rows={3}
-                />
-              </div>
-
-              <div>
-                <Label>Materials/Inventory</Label>
-                <p className="text-sm text-muted-foreground">{editingJob && !editingJob.stock_tracked ? 'Historical job: stock counts are managed manually for this job.' : 'Parts are deducted when this job is completed. Cancelling or reopening restores them.'}</p>
-                <InventorySelector
-                  jobId={editingJob?.id}
-                  selectedItems={selectedInventory}
-                  onItemsChange={setSelectedInventory}
-                />
-              </div>
-
-              <div className="flex gap-2">
-                <Button disabled={saving} type="submit" className="flex-1">
-                  {editingJob ? 'Update' : 'Create'}
-                </Button>
-                <Button disabled={saving} type="button" variant="outline" onClick={() => setDialogOpen(false)}>
-                  Cancel
-                </Button>
-              </div>
-            </form>
-          </DialogContent>
-        </Dialog>
-      </div>
-
-      {/* Search and Filters */}
-      <div className="space-y-3">
-        <div className="flex gap-2 flex-wrap">
-          <div className="relative flex-1 min-w-[200px]">
-            <Search className="absolute left-3 top-3 h-4 w-4 text-muted-foreground" />
-            <Input
-              placeholder="Search jobs..."
-              value={searchTerm}
-              onChange={(e) => setSearchTerm(e.target.value)}
-              className="pl-10"
-            />
+    <PageShell
+      title="Jobs"
+      subtitle={loading ? 'Loading…' : `${jobs.filter((j) => isOpen(j.status)).length} open`}
+      actions={
+        <Button onClick={() => openNewJob()} className="hidden gap-2 md:inline-flex">
+          <Plus className="h-4 w-4" aria-hidden /> Add job
+        </Button>
+      }
+      tabs={
+        <div className="space-y-3">
+          <div className="grid grid-cols-2 gap-2 lg:grid-cols-4">
+            {([
+              ["Today's jobs", loading ? '—' : String(stats.today), 'Booked for today', () => showOnly({ when: 'today' })],
+              ['In progress', loading ? '—' : String(stats.inProgress), 'Started, not finished', () => showOnly({ status: 'in_progress' })],
+              ['Outstanding', loading ? '—' : formatCurrency(stats.owed), `${stats.owedCount} completed ${stats.owedCount === 1 ? 'job' : 'jobs'} owing`, () => showOnly({ owed: '1' })],
+              ['Revenue this month', loading ? '—' : formatCurrency(stats.revenue), `${formatCurrency(stats.collected)} collected`, () => showOnly({ status: 'completed' })],
+            ] as const).map(([title, value, detail, onClick]) => (
+              <button
+                key={title}
+                type="button"
+                onClick={onClick}
+                className="plate px-3 py-2 text-left transition-colors duration-fast ease-out hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              >
+                <span className="block text-[13px] text-muted-foreground">{title}</span>
+                <span className="block text-xl font-bold tabular-nums">{value}</span>
+                <span className="block truncate text-[13px] text-muted-foreground">{detail}</span>
+              </button>
+            ))}
           </div>
-          
-          <Select value={sortBy} onValueChange={(value: any) => setSortBy(value)}>
-            <SelectTrigger className="w-[180px]">
-              <ArrowUpDown className="h-4 w-4 mr-2" />
-              <SelectValue />
-            </SelectTrigger>
-            <SelectContent>
-              <SelectItem value="date-new">Newest First</SelectItem>
-              <SelectItem value="date-old">Oldest First</SelectItem>
-              <SelectItem value="price-high">Price: High-Low</SelectItem>
-              <SelectItem value="price-low">Price: Low-High</SelectItem>
-              <SelectItem value="customer">Customer A-Z</SelectItem>
-            </SelectContent>
-          </Select>
-        </div>
-        
-        {/* Filter Chips */}
-        <div className="flex flex-wrap gap-2">
-          <Badge 
-            variant={!statusFilter ? "default" : "outline"}
-            className="cursor-pointer hover:bg-primary/90 transition-colors px-3 py-1"
-            onClick={() => {
-              const newParams = new URLSearchParams(searchParams);
-              newParams.delete('status');
-              setSearchParams(newParams);
-            }}
-          >
-            All Jobs
-          </Badge>
-          <Badge 
-            variant={statusFilter === 'pending' ? "default" : "outline"}
-            className="cursor-pointer hover:bg-amber-500 hover:text-white transition-colors px-3 py-1 border-amber-500 text-amber-600 data-[state=active]:bg-amber-500 data-[state=active]:text-white"
-            onClick={() => {
-              const newParams = new URLSearchParams(searchParams);
-              newParams.set('status', 'pending');
-              setSearchParams(newParams);
-            }}
-          >
-            🟡 Pending ({jobs.filter(j => j.status === 'pending').length})
-          </Badge>
-          <Badge 
-            variant={statusFilter === 'in_progress' ? "default" : "outline"}
-            className="cursor-pointer hover:bg-blue-500 hover:text-white transition-colors px-3 py-1 border-blue-500 text-blue-600 data-[state=active]:bg-blue-500 data-[state=active]:text-white"
-            onClick={() => {
-              const newParams = new URLSearchParams(searchParams);
-              newParams.set('status', 'in_progress');
-              setSearchParams(newParams);
-            }}
-          >
-            🔵 In Progress ({jobs.filter(j => j.status === 'in_progress').length})
-          </Badge>
-          <Badge 
-            variant={statusFilter === 'completed' ? "default" : "outline"}
-            className="cursor-pointer hover:bg-green-500 hover:text-white transition-colors px-3 py-1 border-green-500 text-green-600 data-[state=active]:bg-green-500 data-[state=active]:text-white"
-            onClick={() => {
-              const newParams = new URLSearchParams(searchParams);
-              newParams.set('status', 'completed');
-              setSearchParams(newParams);
-            }}
-          >
-            🟢 Completed ({jobs.filter(j => j.status === 'completed').length})
-          </Badge>
-          
-          {(statusFilter || whenFilter || hasRangeFilter) && (
-            <Button
-              variant="ghost"
-              size="sm"
-              onClick={() => {
-                setSearchParams(new URLSearchParams());
-              }}
-              className="h-11 sm:h-7 text-sm sm:text-xs"
-            >
-              Clear Filters
-            </Button>
+          <div className="flex flex-wrap gap-2">
+            <div className="relative min-w-[200px] flex-1">
+              <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" aria-hidden />
+              <Input
+                type="search"
+                aria-label="Search jobs"
+                placeholder="Name, phone, vehicle, job #, FCC ID or part"
+                value={searchTerm}
+                onChange={(e) => setSearchTerm(e.target.value)}
+                className="h-11 bg-card pl-10"
+              />
+            </div>
+            <Select value={sortBy} onValueChange={(v: SortBy) => setSortBy(v)}>
+              <SelectTrigger className="h-11 w-auto min-w-[170px] gap-2" aria-label="Sort jobs">
+                <ArrowUpDown className="mr-1 h-4 w-4" aria-hidden />
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value="today-first">Today first</SelectItem>
+                <SelectItem value="date-new">Appointment: newest</SelectItem>
+                <SelectItem value="date-old">Appointment: oldest</SelectItem>
+                <SelectItem value="created">Recently created</SelectItem>
+                <SelectItem value="price-high">Price: high to low</SelectItem>
+                <SelectItem value="price-low">Price: low to high</SelectItem>
+                <SelectItem value="status">Job status</SelectItem>
+              </SelectContent>
+            </Select>
+          </div>
+          <div className="flex flex-wrap gap-2">
+            <Select value={view} onValueChange={(v) => setParam('status', v)}>
+              <SelectTrigger className="h-11 w-auto min-w-[150px] flex-1 gap-2 sm:flex-none" aria-label="Filter by job status"><SelectValue /></SelectTrigger>
+              <SelectContent>
+                <SelectItem value="all">All statuses</SelectItem>
+                <SelectItem value="open">Open (not finished)</SelectItem>
+                {statusOptions.map((o) => <SelectItem key={o.value} value={o.value}>{o.label}</SelectItem>)}
+              </SelectContent>
+            </Select>
+            <Select value={payView} onValueChange={(v) => setParam('pay', v)}>
+              <SelectTrigger className="h-11 w-auto min-w-[150px] flex-1 gap-2 sm:flex-none" aria-label="Filter by payment status"><SelectValue /></SelectTrigger>
+              <SelectContent>
+                <SelectItem value="all">All payments</SelectItem>
+                {(['unpaid', 'partial', 'paid'] as const).map((v) => <SelectItem key={v} value={v}>{paymentStatusLabel[v]}</SelectItem>)}
+              </SelectContent>
+            </Select>
+          </div>
+          {hasDateFilter && (
+            <div className="flex items-center gap-2 text-sm">
+              <span className="text-muted-foreground">
+                Showing {owedOnly ? 'completed jobs with a balance' : whenFilter === 'today' ? "today's jobs" : whenFilter === 'week' ? "this week's jobs" : whenFilter === 'month' ? "this month's jobs" : 'a date range of jobs'}.
+              </span>
+              <Button variant="ghost" size="sm" onClick={() => { const n = new URLSearchParams(searchParams); ['when', 'from', 'to', 'owed'].forEach((k) => n.delete(k)); setSearchParams(n, { replace: true }); }}>
+                Show all
+              </Button>
+            </div>
           )}
         </div>
-      </div>
-
-      {/* Jobs List */}
-      <div className="grid gap-4">
-        {filteredJobs.length === 0 ? (
-          <Card>
-            <CardContent className="p-6 text-center">
-              <p className="text-muted-foreground">
-                {searchTerm || statusFilter || whenFilter || hasRangeFilter
-                  ? 'No jobs found matching your current filters.'
-                  : 'No jobs added yet.'}
-              </p>
-              {(statusFilter || whenFilter || hasRangeFilter) && (
-                <div className="mt-4">
-                  <Button
-                    variant="outline"
-                    size="sm"
-                    onClick={() => {
-                      setSearchParams(new URLSearchParams());
-                    }}
-                    className="h-11 sm:h-8"
-                  >
-                    Clear Filters
-                  </Button>
-                </div>
-              )}
-            </CardContent>
-          </Card>
+      }
+    >
+      <div className="grid gap-3 lg:grid-cols-2" aria-live="polite">
+        {loadError && (
+          <div role="alert" className="plate flex flex-col gap-3 border-destructive/50 p-4 sm:flex-row sm:items-center sm:justify-between lg:col-span-2">
+            <p className="text-sm">Couldn't load your jobs{jobs.length ? ', so this list may be out of date' : ''}. {loadError}</p>
+            <Button variant="outline" onClick={() => { setLoading(true); void loadJobs(); }}>Retry</Button>
+          </div>
+        )}
+        {loading ? (
+          [0, 1, 2].map((i) => <Skeleton key={i} className="h-40 rounded-sm" />)
+        ) : loadError && jobs.length === 0 ? null : filteredJobs.length === 0 ? (
+          <div className="plate p-6 text-center lg:col-span-2">
+            {jobs.length === 0 ? (
+              <>
+                <p className="font-narrow text-lg font-bold">No jobs yet</p>
+                <p className="mt-1 text-sm text-muted-foreground">Add the job you're on now: the vehicle, the key it took and the price.</p>
+                <Button onClick={() => openNewJob()} className="mt-4 gap-2"><Plus className="h-4 w-4" aria-hidden /> Add job</Button>
+              </>
+            ) : (
+              <>
+                <p className="text-muted-foreground">No jobs match {searchTerm ? `“${searchTerm}”` : 'this view'}.</p>
+                <Button variant="outline" className="mt-4" onClick={() => { setSearchTerm(''); setSearchParams(new URLSearchParams(), { replace: true }); }}>
+                  Show all jobs
+                </Button>
+              </>
+            )}
+          </div>
         ) : (
           filteredJobs.map((job) => (
-            <Card key={job.id} className="hover:shadow-md transition-shadow">
-              <CardHeader className="pb-3">
-                <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
-                  <div className="flex-1 min-w-0">
-                    <div className="flex items-start justify-between gap-2">
-                      <div className="min-w-0">
-                        <CardTitle className="text-lg truncate">{job.customers?.name}</CardTitle>
-                        <p className="text-sm text-muted-foreground">{formatJobType(job.job_type)}</p>
-                        {job.customers?.address && (
-                          <p className="text-xs text-muted-foreground mt-1 flex items-center gap-1">
-                            <MapPin className="h-3 w-3" />
-                            {job.customers.address}
-                          </p>
-                        )}
-                      </div>
-                      <div className="flex items-center gap-1 flex-shrink-0">
-                        {job.customers?.phone && (
-                          <>
-                            <Button
-                              variant="ghost"
-                              size="sm"
-                              onClick={() => handleSMSCustomer(job.customers.phone!, job.customers.name, formatJobType(job.job_type))}
-                              className="h-11 w-11 sm:h-6 sm:w-6 p-0 text-primary hover:bg-primary/10"
-                              title="Send SMS"
-                            >
-                              <MessageSquare className="h-4 w-4 sm:h-3 sm:w-3" />
-                            </Button>
-                            <Button
-                              variant="ghost"
-                              size="sm"
-                              onClick={() => handleCallCustomer(job.customers.phone!)}
-                              className="h-11 w-11 sm:h-6 sm:w-6 p-0 text-primary hover:bg-primary/10"
-                              title="Call"
-                            >
-                              <Phone className="h-4 w-4 sm:h-3 sm:w-3" />
-                            </Button>
-                          </>
-                        )}
-                        {job.customers?.address && (
-                          <Button
-                            variant="ghost"
-                            size="sm"
-                            onClick={() => handleGetDirections(job.customers.address!, job.customers.name)}
-                            className="h-11 w-11 sm:h-6 sm:w-6 p-0 text-primary hover:bg-primary/10"
-                            title="Directions"
-                          >
-                            <MapPin className="h-4 w-4 sm:h-3 sm:w-3" />
-                          </Button>
-                        )}
-                      </div>
-                    </div>
-                  </div>
-                  <div className="flex flex-wrap items-center gap-2 sm:flex-nowrap sm:justify-end">
-                    <Badge variant="outline" className={getStatusColor(job.status)}>
-                      {getStatusIcon(job.status)} {job.status.replace(/_/g, ' ')}
-                    </Badge>
-                    {job.status !== 'completed' && job.price && (
-                      <Button
-                        size="sm"
-                        onClick={async () => {
-                          try {
-                            await api.updateJob(job.id, {
-                              expectedVersion: job.version,
-                              status: 'completed',
-                            });
-                            toast({
-                              title: 'Job Completed',
-                              description: 'Job marked as completed successfully',
-                            });
-                            loadJobs();
-                          } catch (error) {
-                            console.error('Error updating job status:', error);
-                            toast({
-                              title: 'Error',
-                              description: error instanceof Error ? error.message : 'Failed to mark job as completed',
-                              variant: 'destructive',
-                            });
-                          }
-                        }}
-                        className="h-11 sm:h-7 px-3 sm:px-2 text-sm sm:text-xs bg-green-500 hover:bg-green-600 text-white"
-                      >
-                        Mark Completed
-                      </Button>
-                    )}
-                    {job.status === 'completed' && job.price && (
-                      <Button
-                        size="sm"
-                        onClick={() => {
-                          setSelectedJobForReceipt(job);
-                          setReceiptDialogOpen(true);
-                        }}
-                        variant="outline"
-                        className="h-11 sm:h-8 text-sm sm:text-xs gap-1 transition-colors"
-                        title="Send Receipt"
-                      >
-                        📧 <span className="hidden sm:inline">Receipt</span>
-                      </Button>
-                    )}
-                    <Button
-                      variant="ghost"
-                      size="sm"
-                      onClick={() => handleEdit(job)}
-                      className="h-11 w-11 sm:h-9 sm:w-9 p-0"
-                      aria-label={`Edit ${formatJobType(job.job_type)} job for ${job.customers?.name ?? 'customer'}`}
-                      title="Edit job"
-                    >
-                      <Edit className="h-4 w-4" />
-                    </Button>
-                    <Button
-                      variant="ghost"
-                      size="sm"
-                      onClick={() => handleDelete(job.id)}
-                      className="h-11 w-11 sm:h-9 sm:w-9 p-0 text-destructive hover:text-destructive"
-                      aria-label={`Delete ${formatJobType(job.job_type)} job for ${job.customers?.name ?? 'customer'}`}
-                      title="Delete job"
-                    >
-                      <Trash2 className="h-4 w-4" />
-                    </Button>
-                  </div>
-                </div>
-              </CardHeader>
-               <CardContent className="pt-0">
-                <div className="grid md:grid-cols-2 gap-4 text-sm">
-                  <div className="space-y-2">
-                    {job.vehicle_lock_details && (
-                      <p><span className="font-medium">Details:</span> {job.vehicle_lock_details}</p>
-                    )}
-                    <div className="flex items-center gap-2 text-muted-foreground">
-                      <Calendar className="h-4 w-4" />
-                      {format(new Date(job.job_date), 'MMM dd, yyyy')}
-                    </div>
-                    {!!job.miles && job.miles > 0 && (
-                      <div className="flex items-center gap-2 text-muted-foreground">
-                        <Navigation className="h-4 w-4" />
-                        {Number(job.miles).toFixed(1)} mi
-                      </div>
-                    )}
-                  </div>
-                  
-                  <div className="space-y-2">
-                     {/* Pricing Information */}
-                     <div className="space-y-1">
-                       {job.price && (
-                         <div className="flex items-center justify-between">
-                           <span className="text-muted-foreground">Price:</span>
-                           <span className="font-medium text-green-600">${Number(job.price).toFixed(2)}</span>
-                         </div>
-                       )}
-                       {job.material_cost && job.material_cost > 0 && (
-                         <div className="flex items-center justify-between">
-                           <span className="text-muted-foreground">Materials:</span>
-                           <span className="font-medium text-orange-600">${Number(job.material_cost).toFixed(2)}</span>
-                         </div>
-                       )}
-                       {job.profit_margin !== undefined && job.profit_margin !== null && job.profit_margin > 0 && (
-                         <div className="flex items-center justify-between">
-                           <span className="text-muted-foreground">Profit:</span>
-                           <span className={`font-medium ${job.profit_margin > 50 ? 'text-green-600' : job.profit_margin > 25 ? 'text-yellow-600' : 'text-red-600'}`}>
-                             {Number(job.profit_margin).toFixed(1)}%
-                           </span>
-                         </div>
-                       )}
-                     </div>
-                    
-                    {job.customers?.phone && (
-                      <p className="text-xs text-muted-foreground flex items-center gap-1">
-                        <Phone className="h-3 w-3" />
-                        {job.customers.phone}
-                      </p>
-                    )}
-                  </div>
-                </div>
-
-                {/* Material Usage Summary */}
-                {job.material_cost && job.material_cost > 0 && (
-                  <div className="mt-4 pt-4 border-t">
-                    <div className="flex items-center gap-2 text-sm">
-                      <Package className="h-4 w-4 text-muted-foreground" />
-                      <span className="text-muted-foreground">Materials used</span>
-                      <Badge variant="outline" className="ml-auto">
-                        ${Number(job.material_cost).toFixed(2)}
-                      </Badge>
-                    </div>
-                  </div>
-                )}
-                {job.notes && (
-                  <div className="mt-4 pt-4 border-t">
-                    <p className="text-sm text-muted-foreground">{job.notes}</p>
-                  </div>
-                )}
-              </CardContent>
-            </Card>
+            <JobCard
+              key={job.id}
+              job={job}
+              highlight={job.id === highlightId}
+              onStart={(j) => void setStatus(j, 'in_progress', 'Job started')}
+              onComplete={complete}
+              onPayment={setPaymentJob}
+              onReceipt={setReceiptJob}
+              onEdit={handleEdit}
+              onReschedule={setRescheduleJob}
+              onCancel={(j) => void cancelJob(j)}
+              onDelete={(j) => void handleDelete(j)}
+            />
           ))
         )}
       </div>
 
-      {/* Receipt Dialog */}
-      {selectedJobForReceipt && (
+      <Dialog open={dialogOpen} onOpenChange={(open) => { if (!open) void closeDialog(); }}>
+        <DialogContent className="max-h-[92vh] overflow-y-auto sm:max-w-2xl">
+          <DialogHeader>
+            <DialogTitle>{editingJob ? 'Edit job' : 'New job'}</DialogTitle>
+            <DialogDescription>
+              {editingJob && !editingJob.stock_tracked
+                ? 'Older job: its parts were counted by hand, so editing them won’t change stock.'
+                : 'Parts come out of stock when the job is completed. Reopening or cancelling puts them back.'}
+            </DialogDescription>
+          </DialogHeader>
+
+          <form onSubmit={handleSubmit} className="space-y-5">
+            <fieldset className="space-y-3">
+              <legend className="font-narrow text-lg font-bold">Vehicle</legend>
+              <div className="grid grid-cols-[1fr_1fr_6rem] gap-2">
+                <div className="space-y-1">
+                  <Label htmlFor="job-make">Make</Label>
+                  <Input id="job-make" list="job-makes" autoComplete="off" value={formData.vehicle_make} onChange={(e) => setFormData({ ...formData, vehicle_make: e.target.value })} placeholder="Toyota" />
+                  <datalist id="job-makes">{vehicleMakes.map((m) => <option key={m} value={m} />)}</datalist>
+                </div>
+                <div className="space-y-1">
+                  <Label htmlFor="job-model">Model</Label>
+                  <Input id="job-model" autoComplete="off" value={formData.vehicle_model} onChange={(e) => setFormData({ ...formData, vehicle_model: e.target.value })} placeholder="Camry" />
+                </div>
+                <div className="space-y-1">
+                  <Label htmlFor="job-year">Year</Label>
+                  <Input
+                    id="job-year"
+                    inputMode="numeric"
+                    pattern="[0-9]{4}"
+                    maxLength={4}
+                    value={formData.vehicle_year}
+                    onChange={(e) => setFormData({ ...formData, vehicle_year: e.target.value.replace(/\D/g, '').slice(0, 4) })}
+                    placeholder="2019"
+                  />
+                </div>
+              </div>
+            </fieldset>
+
+            <div className="grid gap-3 sm:grid-cols-2">
+              <div className="space-y-1">
+                <Label htmlFor="job-type">Job type</Label>
+                <Select value={formData.job_type} onValueChange={(value) => setFormData({ ...formData, job_type: value })}>
+                  <SelectTrigger id="job-type"><SelectValue placeholder="What was the work?" /></SelectTrigger>
+                  <SelectContent>
+                    {jobTypes.map((t) => <SelectItem key={t.value} value={t.value}>{t.label}</SelectItem>)}
+                  </SelectContent>
+                </Select>
+              </div>
+              <div className="space-y-1">
+                <div className="flex items-baseline justify-between">
+                  <Label htmlFor="job-customer">Customer</Label>
+                  {!newCustomerOpen && (
+                    <button type="button" className="text-sm font-medium text-primary hover:underline" onClick={() => setNewCustomerOpen(true)}>
+                      + New customer
+                    </button>
+                  )}
+                </div>
+                <Select
+                  value={formData.customer_id}
+                  onValueChange={(value) => setFormData({ ...formData, customer_id: value })}
+                  onOpenChange={(open) => { if (!open) setCustomerSelectSearch(''); }}
+                >
+                  <SelectTrigger id="job-customer"><SelectValue placeholder="Choose a customer" /></SelectTrigger>
+                  <SelectContent>
+                    <div className="p-2">
+                      <Input
+                        aria-label="Search customers"
+                        placeholder="Search customers"
+                        value={customerSelectSearch}
+                        onChange={(e) => setCustomerSelectSearch(e.target.value)}
+                        onKeyDown={(e) => { e.stopPropagation(); if (e.key === 'Enter') e.preventDefault(); }}
+                      />
+                    </div>
+                    {customers
+                      .filter((c) => (c.name || '').toLowerCase().includes(customerSelectSearch.toLowerCase()))
+                      .map((c) => <SelectItem key={c.id} value={c.id}>{c.name}</SelectItem>)}
+                  </SelectContent>
+                </Select>
+                {newCustomerOpen && (
+                  <div className="plate mt-2 space-y-2 p-3">
+                    <div className="space-y-1">
+                      <Label htmlFor="nc-name">New customer's name</Label>
+                      <Input id="nc-name" autoComplete="off" value={newCustomer.name} onChange={(e) => setNewCustomer((p) => ({ ...p, name: e.target.value }))} onKeyDown={(e) => { if (e.key === 'Enter') { e.preventDefault(); void createCustomerInline(); } }} />
+                    </div>
+                    <div className="space-y-1">
+                      <Label htmlFor="nc-phone">Phone</Label>
+                      <Input id="nc-phone" type="tel" inputMode="tel" autoComplete="off" value={newCustomer.phone} onChange={(e) => setNewCustomer((p) => ({ ...p, phone: e.target.value }))} onKeyDown={(e) => { if (e.key === 'Enter') { e.preventDefault(); void createCustomerInline(); } }} />
+                    </div>
+                    <div className="flex gap-2">
+                      <Button type="button" onClick={() => void createCustomerInline()} disabled={creatingCustomer}>
+                        {creatingCustomer ? 'Adding…' : 'Add customer'}
+                      </Button>
+                      <Button type="button" variant="outline" onClick={() => { setNewCustomerOpen(false); setNewCustomer({ name: '', phone: '' }); }} disabled={creatingCustomer}>
+                        Cancel
+                      </Button>
+                    </div>
+                  </div>
+                )}
+              </div>
+            </div>
+
+            <InventorySelector
+              jobId={editingJob?.id}
+              selectedItems={selectedInventory}
+              onItemsChange={setSelectedInventory}
+              vehicle={{ make: formData.vehicle_make, model: formData.vehicle_model, year: formData.vehicle_year }}
+            />
+
+            <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+              <div className="space-y-1">
+                <Label htmlFor="job-price">Price</Label>
+                <Input id="job-price" type="number" inputMode="decimal" step="0.01" min="0" value={formData.price} onChange={(e) => setFormData({ ...formData, price: e.target.value })} placeholder="0.00" />
+              </div>
+              <div className="space-y-1">
+                <Label htmlFor="job-miles">Miles driven</Label>
+                <Input id="job-miles" type="number" inputMode="decimal" step="0.1" min="0" value={formData.miles} onChange={(e) => setFormData({ ...formData, miles: e.target.value })} placeholder="0" />
+              </div>
+              <div className="space-y-1">
+                <Label htmlFor="job-status">Status</Label>
+                <Select value={formData.status} onValueChange={(value) => setFormData({ ...formData, status: value })}>
+                  <SelectTrigger id="job-status"><SelectValue /></SelectTrigger>
+                  <SelectContent>
+                    {statusOptions.map((s) => <SelectItem key={s.value} value={s.value}>{s.label}</SelectItem>)}
+                  </SelectContent>
+                </Select>
+              </div>
+              <div className="space-y-1">
+                <Label htmlFor="job-date">Appointment date</Label>
+                <Popover>
+                  <PopoverTrigger asChild>
+                    <Button id="job-date" variant="outline" className="w-full justify-start gap-2 px-3 font-normal">
+                      <CalendarIcon className="h-4 w-4" aria-hidden />
+                      {isValid(selectedDate) ? format(selectedDate, 'MMM d') : 'Pick a date'}
+                    </Button>
+                  </PopoverTrigger>
+                  <PopoverContent className="w-auto p-0" align="end">
+                    <CalendarComponent
+                      mode="single"
+                      selected={isValid(selectedDate) ? selectedDate : undefined}
+                      onSelect={(date) => { if (date) setFormData({ ...formData, job_date: format(date, 'yyyy-MM-dd') }); }}
+                      initialFocus
+                      className="pointer-events-auto p-3"
+                    />
+                  </PopoverContent>
+                </Popover>
+              </div>
+            </div>
+
+            <div className="space-y-1">
+              <Label htmlFor="job-time">Appointment time (optional)</Label>
+              <Input id="job-time" type="time" className="w-40" value={formData.appointment_time} onChange={(e) => setFormData({ ...formData, appointment_time: e.target.value })} />
+            </div>
+
+            <div className="space-y-1">
+              <Label htmlFor="job-notes">Notes</Label>
+              <Textarea id="job-notes" value={formData.notes} onChange={(e) => setFormData({ ...formData, notes: e.target.value })} rows={2} placeholder="Anything to remember about this job" />
+            </div>
+
+            <div className="sticky bottom-0 -mx-6 flex gap-2 border-t border-border bg-background px-6 py-3">
+              {editingJob && (
+                <Button
+                  type="button"
+                  variant="ghost"
+                  disabled={saving}
+                  className="text-destructive hover:bg-destructive/10 hover:text-destructive"
+                  onClick={async () => {
+                    const job = editingJob;
+                    snapshot.current = '';
+                    setDialogOpen(false);
+                    setEditingJob(null);
+                    await handleDelete(job);
+                  }}
+                >
+                  Delete
+                </Button>
+              )}
+              <Button type="button" variant="outline" disabled={saving} onClick={() => void closeDialog()} className="ml-auto">
+                Cancel
+              </Button>
+              <Button type="submit" disabled={saving} className="min-w-[8rem] flex-1 sm:flex-none">
+                {saving ? 'Saving…' : editingJob ? 'Save job' : 'Add job'}
+              </Button>
+            </div>
+          </form>
+        </DialogContent>
+      </Dialog>
+
+      {receiptJob && (
         <ReceiptDialog
-          open={receiptDialogOpen}
-          onOpenChange={setReceiptDialogOpen}
-          jobData={selectedJobForReceipt}
+          open={!!receiptJob}
+          onOpenChange={(open) => { if (!open) setReceiptJob(null); }}
+          jobData={{
+            id: receiptJob.id,
+            customers: receiptJob.customers,
+            serviceLabel: formatJobType(receiptJob.job_type),
+            vehicle: vehicleLine(receiptJob),
+            notes: receiptJob.notes,
+            price: Number(receiptJob.price) || 0,
+            job_date: receiptJob.job_date,
+            created_at: receiptJob.created_at,
+            reference: jobRef(receiptJob),
+            balance: balanceDue(receiptJob),
+            payments: receiptJob.payments.map((p) => ({ amount: p.amount, method: methodLabel(p.method), paid_at: p.paid_at })),
+            parts: (receiptJob.job_inventory ?? []).map((p) => ({ name: partName(p), quantity: p.quantity_used })),
+          }}
         />
       )}
-    </div>
+      <PaymentDialog job={paymentJob} onClose={() => setPaymentJob(null)} onChanged={() => void loadJobs()} />
+      <RescheduleDialog job={rescheduleJob} onClose={() => setRescheduleJob(null)} onSaved={() => void loadJobs()} />
+      {confirmDialog}
+      {completeDialog}
+    </PageShell>
   );
 }

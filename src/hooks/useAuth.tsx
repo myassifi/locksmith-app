@@ -1,6 +1,7 @@
 import { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
 import { api, AUTH_TOKEN_EVENT } from '@/integrations/api/client';
+import { clearAllDrafts } from '@/lib/drafts';
 
 export interface AuthUser {
   id: string;
@@ -16,7 +17,6 @@ interface AuthContextType {
   sessionError: string | null;
   retrySession: () => Promise<void>;
   signIn: (email: string, password: string) => Promise<{ error: unknown }>;
-  signUp: (email: string, password: string, businessName?: string) => Promise<{ error: unknown }>;
   signOut: () => Promise<void>;
 }
 const AuthContext = createContext<AuthContextType | undefined>(undefined);
@@ -57,12 +57,8 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     try { await api.login(email.trim().toLowerCase(), password); return { error: null }; }
     catch (error) { return { error }; }
   };
-  const signUp = async (email: string, password: string, businessName?: string) => {
-    try { await api.signup(email, password, businessName); return { error: null }; }
-    catch (error) { return { error }; }
-  };
-  const signOut = async () => { ++generation.current; api.logout(); queries.clear(); setUser(null); setSessionError(null); setLoading(false); };
-  return <AuthContext.Provider value={{ user, loading, sessionError, retrySession, signIn, signUp, signOut }}>{children}</AuthContext.Provider>;
+  const signOut = async () => { ++generation.current; clearAllDrafts(); api.logout(); queries.clear(); setUser(null); setSessionError(null); setLoading(false); };
+  return <AuthContext.Provider value={{ user, loading, sessionError, retrySession, signIn, signOut }}>{children}</AuthContext.Provider>;
 }
 export function useAuth() {
   const context = useContext(AuthContext);

@@ -4,6 +4,8 @@ const { PrismaClient } = require('@prisma/client');
 
 const baseline = '20260907000000_postgresql_baseline';
 const schema = path.resolve(__dirname, '../prisma/schema.postgres.prisma');
+// The schema as it was before migrations started; an un-baselined database is checked against this.
+const baselineSchema = path.resolve(__dirname, '../prisma/schema.baseline.prisma');
 const prismaCommand = path.resolve(
   __dirname,
   `../node_modules/.bin/prisma${process.platform === 'win32' ? '.cmd' : ''}`,
@@ -70,7 +72,7 @@ async function main() {
         '--from-url',
         process.env.DATABASE_URL,
         '--to-schema-datamodel',
-        schema,
+        baselineSchema,
         '--exit-code',
       ],
       [0, 2],

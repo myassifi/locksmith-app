@@ -1,217 +1,200 @@
-import {
-  Dialog,
-  DialogContent,
-  DialogHeader,
-  DialogTitle,
-} from '@/components/ui/dialog';
+import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from '@/components/ui/dialog';
 import { Button } from '@/components/ui/button';
 import { Printer, Mail, MessageSquare, Copy, Share2 } from 'lucide-react';
-import { formatCurrency } from '@/lib/format';
-import { format } from 'date-fns';
+import { formatCurrency, toJobDay } from '@/lib/format';
+import { format, isValid } from 'date-fns';
+import { useAuth } from '@/hooks/useAuth';
+import { toast } from '@/hooks/use-toast';
 
-interface Job {
+export interface ReceiptLine {
+  name: string;
+  quantity: number;
+}
+
+interface ReceiptJob {
   id: string;
-  customer?: {
-    name: string;
-    phone?: string;
-    email?: string;
-    address?: string;
-  };
-  customers?: {
-    name: string;
-    phone?: string;
-    email?: string;
-    address?: string;
-  };
-  serviceType?: string;
-  job_type?: string;
-  description?: string;
+  customers?: { name: string; phone?: string; email?: string; address?: string };
+  /** Human-readable service, e.g. "Smart Key Programming". */
+  serviceLabel: string;
+  vehicle?: string;
   notes?: string;
   price: number;
-  materialCost?: number;
-  material_cost?: number;
-  status?: string;
-  createdAt?: string;
+  job_date?: string;
   created_at?: string;
-  completedAt?: string;
-  completed_at?: string;
+  parts?: ReceiptLine[];
+  /** Job number, e.g. HW-1004. */
+  reference?: string;
+  payments?: { amount: number; method: string; paid_at: string }[];
+  /** Still owed. More than zero makes this an invoice rather than a receipt. */
+  balance?: number;
 }
 
 interface ReceiptDialogProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
-  jobData: Job;
+  jobData: ReceiptJob;
 }
 
 export function ReceiptDialog({ open, onOpenChange, jobData }: ReceiptDialogProps) {
-  const customer = jobData.customer || jobData.customers || { name: 'Customer' };
-  const serviceType = jobData.serviceType || jobData.job_type || 'Service';
-  const createdAt = jobData.createdAt || jobData.created_at || new Date().toISOString();
-  const completedAt = jobData.completedAt || jobData.completed_at;
-  const description = jobData.description || jobData.notes;
+  const { user } = useAuth();
+  const business = user?.businessName || 'Heat Wave Locksmith';
+  const customer = jobData.customers || { name: 'Customer' };
+  const day = toJobDay(jobData.job_date || jobData.created_at);
+  const dateText = isValid(day) ? format(day, 'MMM d, yyyy') : '';
+  const number = jobData.reference ?? `HW-${jobData.id.slice(0, 8).toUpperCase()}`;
+  const payments = jobData.payments ?? [];
+  const balance = jobData.balance ?? 0;
+  const kind = balance > 0 ? 'Invoice' : 'Receipt';
+  const paymentLines = payments.map((p) => `Paid ${formatCurrency(p.amount)} by ${p.method}, ${format(new Date(p.paid_at), 'MMM d, yyyy')}`);
+  const parts = jobData.parts ?? [];
 
-  const getReceiptText = () => {
-    const lines: string[] = [];
-    lines.push('Heat Wave Locksmith');
-    lines.push('Receipt');
-    lines.push('');
-    lines.push(`Receipt #: HW-${jobData.id.slice(0, 8).toUpperCase()}`);
-    lines.push(`Date: ${format(new Date(createdAt), 'MMM dd, yyyy')}`);
-    if (completedAt) {
-      lines.push(`Completed: ${format(new Date(completedAt), 'MMM dd, yyyy')}`);
-    }
-    lines.push('');
-    lines.push(`Customer: ${customer.name}`);
-    if (customer.phone) lines.push(`Phone: ${customer.phone}`);
-    if (customer.email) lines.push(`Email: ${customer.email}`);
-    if (customer.address) lines.push(`Address: ${customer.address}`);
-    lines.push('');
-    lines.push(`Service: ${serviceType}`);
-    if (description) lines.push(`Description: ${description}`);
-    lines.push(`Total: ${formatCurrency(jobData.price)}`);
-    lines.push('');
-    lines.push('Thank you for your business!');
-    return lines.join('\n');
-  };
+  const receiptText = () =>
+    [
+      business,
+      user?.phone,
+      user?.address,
+      '',
+      `${kind} ${number}`,
+      dateText && `Date: ${dateText}`,
+      `Customer: ${customer.name}`,
+      '',
+      `${jobData.serviceLabel}${jobData.vehicle ? `, ${jobData.vehicle}` : ''}`,
+      ...parts.map((p) => `  ${p.quantity} × ${p.name}`),
+      jobData.notes,
+      '',
+      `Total: ${formatCurrency(jobData.price)}`,
+      ...paymentLines,
+      balance > 0 ? `Balance due: ${formatCurrency(balance)}` : 'Balance due: $0.00',
+      '',
+      'Thank you for your business.',
+      user?.phone ? `Questions? Call ${user.phone}.` : '',
+    ]
+      .filter((line): line is string => typeof line === 'string')
+      .join('\n')
+      .replace(/\n{3,}/g, '\n\n');
 
-  const normalizePhone = (phone: string) => phone.replace(/[^\d+]/g, '');
-
-  const handlePrint = () => {
-    window.print();
-  };
-
-  const handleEmail = () => {
-    if (!customer.email) return;
-    const subject = `Receipt for ${serviceType} - Heat Wave Locksmith`;
-    const body = getReceiptText();
-    window.location.href = `mailto:${customer.email}?subject=${encodeURIComponent(subject)}&body=${encodeURIComponent(body)}`;
-  };
-
-  const handleSMS = () => {
-    if (!customer.phone) return;
-    const body = getReceiptText();
-    const normalized = normalizePhone(customer.phone);
-    const isIOS = /iPhone|iPad|iPod/.test(navigator.userAgent);
-    window.location.href = `sms:${normalized}${isIOS ? '&' : '?'}body=${encodeURIComponent(body)}`;
-  };
+  const phone = customer.phone?.replace(/[^\d+]/g, '');
 
   const handleCopy = async () => {
-    const text = getReceiptText();
-
-    if (navigator.clipboard?.writeText) {
-      await navigator.clipboard.writeText(text);
-      return;
+    try {
+      await navigator.clipboard.writeText(receiptText());
+      toast({ title: 'Receipt copied', description: 'Paste it into a text or email.' });
+    } catch {
+      toast({ title: "Couldn't copy the receipt", description: 'Your browser blocked the clipboard. Use Text or Print instead.', variant: 'destructive' });
     }
-
-    const textarea = document.createElement('textarea');
-    textarea.value = text;
-    textarea.setAttribute('readonly', '');
-    textarea.style.position = 'fixed';
-    textarea.style.left = '-9999px';
-    document.body.appendChild(textarea);
-    textarea.select();
-    document.execCommand('copy');
-    document.body.removeChild(textarea);
   };
 
   const canShare = typeof navigator !== 'undefined' && typeof navigator.share === 'function';
   const handleShare = async () => {
-    if (!canShare) return;
-    await navigator.share({
-      title: 'Receipt',
-      text: getReceiptText(),
-    });
+    try {
+      await navigator.share({ title: `${kind} ${number}`, text: receiptText() });
+    } catch (error) {
+      if ((error as Error)?.name !== 'AbortError') {
+        toast({ title: "Couldn't share the receipt", description: 'Try Copy or Text instead.', variant: 'destructive' });
+      }
+    }
   };
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="max-w-2xl">
-        <DialogHeader>
-          <DialogTitle>Receipt</DialogTitle>
+      <DialogContent className="max-w-xl">
+        <DialogHeader className="no-print">
+          <DialogTitle>{kind} for {customer.name}</DialogTitle>
+          <DialogDescription>Send it by text, email or share. To save a PDF, choose Print, then Save as PDF.</DialogDescription>
         </DialogHeader>
-        
-        <div className="space-y-6 p-6 bg-white text-black print:p-0">
-          <div className="text-center border-b pb-4">
-            <h2 className="text-2xl font-bold">Heat Wave Locksmith</h2>
-            <p className="text-sm text-gray-600">Professional Locksmith Services</p>
-          </div>
 
-          <div className="grid grid-cols-2 gap-4 text-sm">
+        <div className="print-area space-y-5 border border-border bg-white p-5 text-[#111418]">
+          <div className="flex items-start justify-between gap-4 border-b border-[#111418] pb-3">
             <div>
-              <h3 className="font-semibold mb-2">Bill To:</h3>
-              <p>{customer.name}</p>
-              {customer.phone && <p>{customer.phone}</p>}
-              {customer.email && <p>{customer.email}</p>}
-              {customer.address && <p className="text-gray-600">{customer.address}</p>}
+              <p className="font-narrow text-xl font-bold leading-tight sm:text-2xl">{business}</p>
+              {user?.phone && <p className="text-sm">{user.phone}</p>}
+              {user?.address && <p className="text-sm text-[#4A5560]">{user.address}</p>}
             </div>
-            <div className="text-right">
-              <h3 className="font-semibold mb-2">Receipt Details:</h3>
-              <p>Receipt #: HW-{jobData.id.slice(0, 8).toUpperCase()}</p>
-              <p>Date: {format(new Date(createdAt), 'MMM dd, yyyy')}</p>
-              {completedAt && (
-                <p>Completed: {format(new Date(completedAt), 'MMM dd, yyyy')}</p>
-              )}
+            <div className="shrink-0 text-right text-sm">
+              <p className="whitespace-nowrap font-narrow font-bold">{kind} {number}</p>
+              {dateText && <p className="whitespace-nowrap">{dateText}</p>}
             </div>
           </div>
 
-          <div className="border-t border-b py-4">
-            <table className="w-full text-sm">
-              <thead>
-                <tr className="border-b">
-                  <th className="text-left py-2">Description</th>
-                  <th className="text-right py-2">Amount</th>
-                </tr>
-              </thead>
-              <tbody>
-                <tr>
-                  <td className="py-2">
-                    <div className="font-medium">{serviceType}</div>
-                    <div className="text-gray-600">{description || '-'}</div>
-                  </td>
-                  <td className="text-right py-2">{formatCurrency(jobData.price)}</td>
-                </tr>
-              </tbody>
-            </table>
+          <div className="text-sm">
+            <p className="text-[#4A5560]">Billed to</p>
+            <p className="font-medium">{customer.name}</p>
+            {customer.phone && <p>{customer.phone}</p>}
+            {customer.address && <p className="text-[#4A5560]">{customer.address}</p>}
           </div>
 
-          <div className="flex justify-between items-center text-lg font-bold">
-            <span>Total:</span>
-            <span>{formatCurrency(jobData.price)}</span>
+          <table className="w-full text-sm">
+            <thead>
+              <tr className="border-b border-[#C9D1CE] text-left text-[#4A5560]">
+                <th className="py-1.5 font-normal">Service</th>
+                <th className="py-1.5 text-right font-normal">Amount</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr className="align-top">
+                <td className="py-2">
+                  <p className="font-medium">{jobData.serviceLabel}</p>
+                  {jobData.vehicle && <p>{jobData.vehicle}</p>}
+                  {parts.length > 0 && (
+                    <ul className="mt-1 text-[#4A5560]">
+                      {parts.map((p) => (
+                        <li key={p.name}>{p.quantity} × {p.name}</li>
+                      ))}
+                    </ul>
+                  )}
+                  {jobData.notes && <p className="mt-1 text-[#4A5560]">{jobData.notes}</p>}
+                </td>
+                <td className="py-2 text-right tabular-nums">{formatCurrency(jobData.price)}</td>
+              </tr>
+            </tbody>
+          </table>
+
+          <div className="flex items-baseline justify-between border-t border-[#111418] pt-3">
+            <span className="font-narrow text-lg font-bold">Total</span>
+            <span className="font-narrow text-2xl font-bold tabular-nums">{formatCurrency(jobData.price)}</span>
           </div>
 
-          <div className="text-center text-xs text-gray-500 pt-4 border-t">
-            <p>Thank you for your business!</p>
-            <p>For questions about this receipt, please contact us.</p>
+          <div className="space-y-1 text-sm">
+            {paymentLines.map((line, i) => (
+              <p key={i} className="text-[#4A5560]">{line}</p>
+            ))}
+            <p className="flex justify-between font-semibold">
+              <span>Balance due</span>
+              <span className="tabular-nums">{formatCurrency(balance)}</span>
+            </p>
           </div>
+
+          <p className="text-center text-xs text-[#4A5560]">
+            Thank you for your business.{user?.phone ? ` Questions? Call ${user.phone}.` : ''}
+          </p>
         </div>
 
-        <div className="grid grid-cols-2 sm:flex sm:flex-row gap-2 print:hidden">
-          <Button onClick={handlePrint} className="col-span-2 sm:flex-1">
-            <Printer className="h-4 w-4 mr-2" />
-            Print
-          </Button>
-          <Button onClick={handleCopy} variant="outline" className="flex-1">
-            <Copy className="h-4 w-4 mr-2" />
-            Copy
-          </Button>
-          {canShare && (
-            <Button onClick={handleShare} variant="outline" className="flex-1">
-              <Share2 className="h-4 w-4 mr-2" />
-              Share
-            </Button>
-          )}
-          {customer.phone && (
-            <Button onClick={handleSMS} variant="outline" className="flex-1">
-              <MessageSquare className="h-4 w-4 mr-2" />
-              Text
+        <div className="no-print grid grid-cols-2 gap-2 sm:flex">
+          {phone && (
+            <Button asChild className="sm:flex-1">
+              <a href={`sms:${phone}${/iPhone|iPad|iPod/.test(navigator.userAgent) ? '&' : '?'}body=${encodeURIComponent(receiptText())}`}>
+                <MessageSquare className="mr-2 h-4 w-4" aria-hidden /> Text
+              </a>
             </Button>
           )}
           {customer.email && (
-            <Button onClick={handleEmail} variant="outline" className="flex-1">
-              <Mail className="h-4 w-4 mr-2" />
-              Email
+            <Button asChild variant="outline" className="sm:flex-1">
+              <a href={`mailto:${customer.email}?subject=${encodeURIComponent(`${kind} ${number} from ${business}`)}&body=${encodeURIComponent(receiptText())}`}>
+                <Mail className="mr-2 h-4 w-4" aria-hidden /> Email
+              </a>
             </Button>
           )}
+          {canShare && (
+            <Button onClick={handleShare} variant="outline" className="sm:flex-1">
+              <Share2 className="mr-2 h-4 w-4" aria-hidden /> Share
+            </Button>
+          )}
+          <Button onClick={handleCopy} variant="outline" className="sm:flex-1">
+            <Copy className="mr-2 h-4 w-4" aria-hidden /> Copy
+          </Button>
+          <Button onClick={() => window.print()} variant="outline" className="sm:flex-1">
+            <Printer className="mr-2 h-4 w-4" aria-hidden /> Print
+          </Button>
         </div>
       </DialogContent>
     </Dialog>

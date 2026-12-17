@@ -44,7 +44,7 @@ export function InventoryFilters({
   return (
     <Popover>
       <PopoverTrigger asChild>
-        <Button variant="outline" size="sm" className="gap-2 touch-target">
+        <Button variant="outline" className="h-11 gap-2">
           <Filter className="h-4 w-4" />
           Filters
           {activeCount > 0 && (
@@ -69,12 +69,12 @@ export function InventoryFilters({
           </div>
           
           <div className="grid gap-2">
-            <Label>Category</Label>
+            <Label htmlFor="stock-filter-1">Category</Label>
             <Select 
               value={filters.category} 
               onValueChange={(value) => onFilterChange({ category: value })}
             >
-              <SelectTrigger>
+              <SelectTrigger id="stock-filter-1">
                 <SelectValue placeholder="All Categories" />
               </SelectTrigger>
               <SelectContent>
@@ -87,12 +87,12 @@ export function InventoryFilters({
           </div>
 
           <div className="grid gap-2">
-            <Label>Make</Label>
+            <Label htmlFor="stock-filter-2">Make</Label>
             <Select 
               value={filters.make} 
               onValueChange={(value) => onFilterChange({ make: value })}
             >
-              <SelectTrigger>
+              <SelectTrigger id="stock-filter-2">
                 <SelectValue placeholder="All Makes" />
               </SelectTrigger>
               <SelectContent>
@@ -105,12 +105,12 @@ export function InventoryFilters({
           </div>
 
           <div className="grid gap-2">
-            <Label>Supplier</Label>
+            <Label htmlFor="stock-filter-3">Supplier</Label>
             <Select 
               value={filters.supplier} 
               onValueChange={(value) => onFilterChange({ supplier: value })}
             >
-              <SelectTrigger>
+              <SelectTrigger id="stock-filter-3">
                 <SelectValue placeholder="All Suppliers" />
               </SelectTrigger>
               <SelectContent>
@@ -123,12 +123,12 @@ export function InventoryFilters({
           </div>
 
           <div className="grid gap-2">
-            <Label>Price Range</Label>
+            <Label htmlFor="stock-filter-4">Price Range</Label>
             <Select 
               value={filters.priceRange} 
               onValueChange={(value) => onFilterChange({ priceRange: value })}
             >
-              <SelectTrigger>
+              <SelectTrigger id="stock-filter-4">
                 <SelectValue placeholder="Any Price" />
               </SelectTrigger>
               <SelectContent>
@@ -142,8 +142,8 @@ export function InventoryFilters({
           </div>
 
           <div className="grid gap-2">
-            <Label>FCC ID</Label>
-            <Input 
+            <Label htmlFor="stock-filter-5">FCC ID</Label>
+            <Input id="stock-filter-5" 
               placeholder="Filter by FCC ID..." 
               value={filters.fccId}
               onChange={(e) => onFilterChange({ fccId: e.target.value })}
