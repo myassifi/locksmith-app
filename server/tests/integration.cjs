@@ -29,7 +29,7 @@ before(async () => {
   await new Promise(resolve => listener.listen(0, '127.0.0.1', resolve));
   port = listener.address().port;
   await new Promise(resolve => listener.close(resolve));
-  child = spawn(process.execPath, ['dist/index.js'], { cwd: serverRoot, env: { ...process.env, DATABASE_URL: databaseUrl, JWT_SECRET: randomUUID() + randomUUID(), HOST: '127.0.0.1', PORT: String(port), UPLOAD_DIR: path.join(scratch, 'uploads') }, stdio: ['ignore', 'pipe', 'pipe'] });
+  child = spawn(process.execPath, ['dist/index.js'], { cwd: serverRoot, env: { ...process.env, DATABASE_URL: databaseUrl, JWT_SECRET: randomUUID() + randomUUID(), HOST: '127.0.0.1', PORT: String(port), UPLOAD_DIR: path.join(scratch, 'uploads'), LOGIN_DISABLED: 'false' }, stdio: ['ignore', 'pipe', 'pipe'] });
   child.stdout.on('data', chunk => { serverOutput += chunk; });
   child.stderr.on('data', chunk => { serverOutput += chunk; });
   for (let i = 0; i < 100; i++) {
@@ -235,6 +235,7 @@ test('HTTP login, ownership, input validation, and completion flow', async () =>
   assert.equal(response.status, 200, await response.clone().text());
   const job = await response.json();
   assert.equal(await getStock(item.id), 8);
+  assert.equal((await send('/api/jobs', { ...jobInput(item), status: 'scheduled' })).status, 200);
   assert.equal((await send(`/api/inventory/${item.id}`, {}, 'DELETE')).status, 409);
   assert.equal((await send(`/api/jobs/${job.id}`, { status: 'cancelled', expectedVersion: job.version }, 'PUT')).status, 200);
   assert.equal(await getStock(item.id), 10);
@@ -246,4 +247,202 @@ test('HTTP login, ownership, input validation, and completion flow', async () =>
   assert.equal((await fetch(base + '/auth/me', { headers: { Authorization: `Bearer ${token}` } })).status, 401);
   const replacement = await profile.json();
   assert.equal((await fetch(base + '/auth/me', { headers: { Authorization: `Bearer ${replacement.token}` } })).status, 200);
+});
+
+test('payments: partial, full, overpay, duplicate request, price and delete guards', async () => {
+  const { user, item } = await fixture();
+  const input = { ...jobInput(item), price: 200, appointmentTime: '14:30' };
+  let job = await change(user.id, 'create', input, tx => operations.saveJob(tx, user.id, input));
+  assert.equal(job.paymentStatus, 'unpaid');
+  assert.equal(job.status, 'completed');
+  assert.ok(job.completedAt);
+  assert.equal(job.jobNumber, 1001);
+  const deposit = { amount: 50, method: 'cash' };
+  const key = randomUUID();
+  for (let i = 0; i < 2; i++) job = await change(user.id, 'pay', deposit, tx => operations.addPayment(tx, user.id, job.id, deposit), key);
+  assert.equal(job.paymentStatus, 'partial');
+  assert.equal(await prisma.payment.count({ where: { jobId: job.id } }), 1);
+  const tooMuch = { amount: 151, method: 'card' };
+  await assert.rejects(change(user.id, 'pay-over', tooMuch, tx => operations.addPayment(tx, user.id, job.id, tooMuch)), /still owed/);
+  const cheaper = { price: 10, expectedVersion: job.version };
+  await assert.rejects(change(user.id, 'cheaper', cheaper, tx => operations.saveJob(tx, user.id, cheaper, job.id)), /already been paid/);
+  const rest = { amount: 150, method: 'zelle' };
+  job = await change(user.id, 'pay-rest', rest, tx => operations.addPayment(tx, user.id, job.id, rest));
+  assert.equal(job.paymentStatus, 'paid');
+  await assert.rejects(change(user.id, 'delete-paid', {}, tx => operations.deleteJob(tx, user.id, job.id)), /payments recorded/);
+  job = await change(user.id, 'unpay', {}, tx => operations.removePayment(tx, user.id, job.id, job.payments[0].id));
+  assert.equal(job.paymentStatus, 'partial');
+  assert.equal(await getStock(item.id), 8);
+});
+
+test('status split: scheduled by default, legacy names handled, job numbers increase', async () => {
+  const { user } = await fixture();
+  const make = input => change(user.id, 'create', input, tx => operations.saveJob(tx, user.id, input));
+  const first = await make({ jobType: 'spare_key', status: 'pending' });
+  const second = await make({ jobType: 'spare_key' });
+  assert.equal(first.status, 'scheduled');
+  assert.equal(second.status, 'scheduled');
+  assert.equal(first.completedAt, null);
+  assert.deepEqual([first.jobNumber, second.jobNumber], [1001, 1002]);
+  await assert.rejects(make({ jobType: 'spare_key', status: 'paid' }), /Record a payment/);
+  await assert.rejects(make({ jobType: 'spare_key', appointmentTime: '25:00' }), /Appointment time/);
+});
+
+test('another account cannot pay or unpay a job', async () => {
+  const one = await fixture(); const two = await fixture();
+  const input = { jobType: 'spare_key', price: 100 };
+  const job = await change(one.user.id, 'create', input, tx => operations.saveJob(tx, one.user.id, input));
+  const pay = { amount: 10, method: 'cash' };
+  await assert.rejects(change(two.user.id, 'pay', pay, tx => operations.addPayment(tx, two.user.id, job.id, pay)), /Job not found/);
+});
+
+test('invoice import updates the cost of existing parts without rewriting saved jobs', async () => {
+  const { user, item } = await fixture();
+  const input = jobInput(item);
+  const job = await change(user.id, 'create', input, tx => operations.saveJob(tx, user.id, input));
+  const cost = async () => (await prisma.inventoryItem.findUniqueOrThrow({ where: { id: item.id } })).cost;
+  const buy = { items: [{ sku: item.sku, description: 'Remote', quantity: 1, price: 15.5 }] };
+  await change(user.id, 'invoice', buy, tx => operations.importItems(tx, user.id, buy));
+  assert.equal(await cost(), 15.5);
+  const free = { items: [{ sku: item.sku, description: 'Remote', quantity: 1, price: 0 }] };
+  await change(user.id, 'invoice-free', free, tx => operations.importItems(tx, user.id, free));
+  assert.equal(await cost(), 15.5);
+  const saved = await prisma.job.findUniqueOrThrow({ where: { id: job.id } });
+  assert.equal(saved.materialCost, 24);
+});
+
+test('a deleted job number is never issued again', async () => {
+  const { user } = await fixture();
+  const make = () => change(user.id, 'create', { jobType: 'spare_key' }, tx => operations.saveJob(tx, user.id, { jobType: 'spare_key' }));
+  const first = await make();
+  const second = await make();
+  await change(user.id, 'delete', {}, tx => operations.deleteJob(tx, user.id, second.id));
+  const third = await make();
+  assert.deepEqual([first.jobNumber, second.jobNumber, third.jobNumber], [1001, 1002, 1003]);
+});
+
+test('deleting a part keeps its history, and importing its SKU brings it back', async () => {
+  const { user, item } = await fixture(5);
+  const input = jobInput(item);
+  const job = await change(user.id, 'create', input, tx => operations.saveJob(tx, user.id, input));
+  await change(user.id, 'archive', {}, tx => operations.archiveInventory(tx, user.id, item.id));
+  const read = () => prisma.inventoryItem.findUniqueOrThrow({ where: { id: item.id }, include: { movements: true } });
+  let part = await read();
+  assert.ok(part.archivedAt);
+  assert.equal(part.quantity, 0);
+  assert.deepEqual(part.movements.map(m => m.type).sort(), ['job_used', 'removed']);
+  const adjust = { delta: 1, reason: 'purchased', expectedVersion: part.version };
+  await assert.rejects(change(user.id, 'adjust', adjust, tx => operations.adjustInventory(tx, user.id, item.id, adjust)), /not found/);
+  const buy = { items: [{ sku: item.sku, description: 'Remote', quantity: 4, price: 12 }] };
+  await change(user.id, 'invoice', buy, tx => operations.importItems(tx, user.id, buy));
+  part = await read();
+  assert.equal(part.archivedAt, null);
+  assert.equal(part.quantity, 4);
+  await change(user.id, 'archive-again', {}, tx => operations.archiveInventory(tx, user.id, item.id));
+  const reopen = { status: 'scheduled', expectedVersion: job.version };
+  await change(user.id, 'reopen', reopen, tx => operations.saveJob(tx, user.id, reopen, job.id));
+  part = await read();
+  assert.equal(part.archivedAt, null);
+  assert.equal(part.quantity, 2);
+});
+
+test('removed payments are voided, keep their record and stop counting', async () => {
+  const { user } = await fixture();
+  const input = { jobType: 'spare_key', price: 100, status: 'completed' };
+  let job = await change(user.id, 'create', input, tx => operations.saveJob(tx, user.id, input));
+  const pay = { amount: 100, method: 'check', reference: 'CHK-204', paidAt: '2026-01-15' };
+  job = await change(user.id, 'pay', pay, tx => operations.addPayment(tx, user.id, job.id, pay));
+  assert.equal(job.payments[0].reference, 'CHK-204');
+  assert.equal(job.payments[0].paidAt.slice(0, 10), '2026-01-15');
+  const why = { reason: 'Bounced' };
+  const id = job.payments[0].id;
+  job = await change(user.id, 'void', why, tx => operations.removePayment(tx, user.id, job.id, id, why));
+  assert.equal(job.paymentStatus, 'unpaid');
+  assert.equal(job.payments.length, 1);
+  assert.equal(job.payments[0].voidReason, 'Bounced');
+  await assert.rejects(change(user.id, 'void-again', why, tx => operations.removePayment(tx, user.id, job.id, id, why)), /already removed/);
+  await assert.rejects(change(user.id, 'delete', {}, tx => operations.deleteJob(tx, user.id, job.id)), /payments recorded/);
+  const again = { amount: 100, method: 'cash' };
+  job = await change(user.id, 'pay-again', again, tx => operations.addPayment(tx, user.id, job.id, again));
+  assert.equal(job.paymentStatus, 'paid');
+  const future = { amount: 1, method: 'cash', paidAt: '2999-01-01' };
+  await assert.rejects(change(user.id, 'future', future, tx => operations.addPayment(tx, user.id, job.id, future)), /future/);
+});
+
+test('LOGIN_DISABLED opens the API without a token but never lets the password change', async () => {
+  const net = require('node:net');
+  const listener = net.createServer();
+  await new Promise(resolve => listener.listen(0, '127.0.0.1', resolve));
+  const openPort = listener.address().port;
+  await new Promise(resolve => listener.close(resolve));
+  const open = spawn(process.execPath, ['dist/index.js'], { cwd: serverRoot, env: { ...process.env, DATABASE_URL: databaseUrl, JWT_SECRET: randomUUID() + randomUUID(), HOST: '127.0.0.1', PORT: String(openPort), UPLOAD_DIR: path.join(scratch, 'uploads'), LOGIN_DISABLED: 'true' }, stdio: 'ignore' });
+  try {
+    const base = `http://127.0.0.1:${openPort}`;
+    for (let i = 0; i < 100; i++) {
+      try { if ((await fetch(base + '/health')).ok) break; } catch {}
+      await new Promise(resolve => setTimeout(resolve, 100));
+    }
+    const me = await (await fetch(base + '/auth/me')).json();
+    assert.equal(me.loginDisabled, true);
+    assert.equal((await fetch(base + '/api/inventory')).status, 200);
+    const change = await fetch(base + '/auth/profile', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ password: 'a-new-password-123' }) });
+    assert.equal(change.status, 403);
+    // The other server, started without the setting, still refuses.
+    assert.equal((await fetch(`http://127.0.0.1:${port}/api/inventory`)).status, 401);
+  } finally {
+    open.kill();
+    await new Promise(resolve => open.once('exit', resolve));
+  }
+});
+
+test('mark all paid settles only completed jobs that owe money, once, and each payment can be voided', async () => {
+  const { user } = await fixture();
+  const make = input => change(user.id, 'create', input, tx => operations.saveJob(tx, user.id, input));
+  const done = await make({ jobType: 'spare_key', status: 'completed', price: 150 });
+  const part = await make({ jobType: 'spare_key', status: 'completed', price: 200 });
+  const open = await make({ jobType: 'spare_key', status: 'scheduled', price: 99 });
+  const free = await make({ jobType: 'spare_key', status: 'completed' });
+  const deposit = { amount: 50, method: 'cash' };
+  await change(user.id, 'pay', deposit, tx => operations.addPayment(tx, user.id, part.id, deposit));
+  const key = randomUUID();
+  const run = () => change(user.id, 'mark', {}, tx => operations.markAllPaid(tx, user.id), key);
+  const first = await run();
+  assert.deepEqual(first, { count: 2, totalCents: 15000 + 15000 });
+  assert.deepEqual(await run(), first);
+  const again = await change(user.id, 'mark-again', {}, tx => operations.markAllPaid(tx, user.id));
+  assert.equal(again.count, 0);
+  const state = id => prisma.job.findUniqueOrThrow({ where: { id }, include: { payments: true } });
+  assert.equal((await state(done.id)).paymentStatus, 'paid');
+  assert.equal((await state(part.id)).payments.reduce((s, p) => s + p.amountCents, 0), 20000);
+  assert.equal((await state(open.id)).paymentStatus, 'unpaid');
+  assert.equal((await state(free.id)).payments.length, 0);
+  const bulk = (await state(done.id)).payments[0];
+  assert.equal(bulk.method, 'unrecorded');
+  assert.equal(bulk.paidAt.getTime(), (await state(done.id)).completedAt.getTime());
+  const why = { reason: 'Not actually paid' };
+  const undone = await change(user.id, 'void', why, tx => operations.removePayment(tx, user.id, done.id, bulk.id, why));
+  assert.equal(undone.paymentStatus, 'unpaid');
+});
+
+test('re-dating moves every payment dated after its job was completed back to that day, once', async () => {
+  const { user } = await fixture();
+  const make = input => change(user.id, 'create', input, tx => operations.saveJob(tx, user.id, input));
+  const job = await make({ jobType: 'spare_key', status: 'completed', price: 100 });
+  const other = await make({ jobType: 'spare_key', status: 'completed', price: 80 });
+  const august = new Date('2026-08-13T12:00:00.000Z');
+  await prisma.job.updateMany({ where: { id: { in: [job.id, other.id] } }, data: { completedAt: august } });
+  const today = new Date();
+  await prisma.payment.create({ data: { userId: user.id, jobId: job.id, amountCents: 10000, method: 'unrecorded', note: 'Marked paid in bulk', paidAt: today } });
+  await prisma.payment.create({ data: { userId: user.id, jobId: other.id, amountCents: 8000, method: 'cash', paidAt: today } });
+  const third = await make({ jobType: 'spare_key', status: 'completed', price: 50 });
+  await prisma.job.update({ where: { id: third.id }, data: { completedAt: august } });
+  await prisma.payment.create({ data: { userId: user.id, jobId: third.id, amountCents: 5000, method: 'cash', paidAt: new Date('2026-08-13T20:00:00.000Z') } });
+  const run = () => change(user.id, 'redate' + randomUUID(), {}, tx => operations.redateBulkPayments(tx, user.id));
+  assert.deepEqual(await run(), { count: 2, totalCents: 18000 });
+  const paidAt = id => prisma.payment.findFirstOrThrow({ where: { jobId: id } }).then(p => p.paidAt.getTime());
+  assert.equal(await paidAt(job.id), august.getTime());
+  assert.equal(await paidAt(other.id), august.getTime());
+  assert.equal(await paidAt(third.id), new Date('2026-08-13T20:00:00.000Z').getTime());
+  assert.match((await prisma.payment.findFirstOrThrow({ where: { jobId: other.id } })).note, /Date corrected from/);
+  assert.deepEqual(await run(), { count: 0, totalCents: 0 });
 });

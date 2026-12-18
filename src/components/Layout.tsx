@@ -1,46 +1,42 @@
 import { useState } from 'react';
 import { useAuth } from '@/hooks/useAuth';
-import { SidebarProvider, SidebarTrigger } from '@/components/ui/sidebar';
+import { SidebarProvider } from '@/components/ui/sidebar';
 import { AppSidebar } from '@/components/AppSidebar';
 import { FloatingActionButton } from '@/components/FloatingActionButton';
 import { BottomNav } from '@/components/mobile/BottomNav';
-import { Button } from '@/components/ui/button';
-import { Badge } from '@/components/ui/badge';
-import { LogOut, Flame, Menu, Sun, Moon, RefreshCw, Bell } from 'lucide-react';
+import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover';
+import { LogOut, Flame, Moon, Sun, RefreshCw, Bell, Settings, BarChart3, CircleUser } from 'lucide-react';
 import { useTheme } from 'next-themes';
 import { useQueryClient, useQuery } from '@tanstack/react-query';
-import { useNavigate } from 'react-router-dom';
+import { Link, useNavigate } from 'react-router-dom';
 import { useInventorySocket } from '@/hooks/useSocket';
 import { api } from '@/integrations/api/client';
+import { needsReorder } from '@/lib/inventory';
 
 interface LayoutProps {
   children: React.ReactNode;
 }
 
+const headerButton =
+  'inline-flex h-11 min-w-11 items-center justify-center gap-2 rounded-sm px-2 text-shell-foreground transition-colors duration-fast ease-out hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring';
+
+const menuItem =
+  'flex h-11 w-full items-center gap-3 rounded-sm px-3 text-left text-[15px] hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring';
+
 export function Layout({ children }: LayoutProps) {
-  // Add dark mode class to html element
-  if (typeof window !== 'undefined') {
-    document.documentElement.classList.toggle('dark', document.documentElement.classList.contains('dark'));
-  }
   const { signOut, user } = useAuth();
   const { theme, setTheme } = useTheme();
   const queryClient = useQueryClient();
   const navigate = useNavigate();
+  const [menuOpen, setMenuOpen] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
 
-  const todayStr = new Date().toLocaleDateString(undefined, {
-    weekday: 'short',
-    month: 'short',
-    day: 'numeric',
-  });
-
-  const { data: alertCount = 0 } = useQuery({
+  // Same rule as the Stock page: anything at or under its threshold, including zero.
+  const { data: reorderCount = 0 } = useQuery({
     queryKey: ['inventory-alerts'],
     queryFn: async () => {
       const items = await api.getInventory();
-      return (items || []).filter(
-        (i: any) => i.quantity === 0 || i.quantity <= (i.low_stock_threshold ?? 3)
-      ).length;
+      return (items || []).filter((i: { quantity: number; low_stock_threshold?: number }) => needsReorder(i)).length;
     },
     staleTime: 60_000,
   });
@@ -48,129 +44,98 @@ export function Layout({ children }: LayoutProps) {
   useInventorySocket(() => { void queryClient.invalidateQueries({ queryKey: ['inventory-alerts'] }); });
 
   const handleSignOut = async () => {
-    try {
-      await signOut();
-      // Force a full page reload to clear all state
-      navigate('/login', { replace: true });
-    } catch (error) {
-      console.error('Sign out error:', error);
-    }
+    setMenuOpen(false);
+    await signOut();
+    navigate('/login', { replace: true });
   };
 
-  const handleRefreshApp = async () => {
+  const handleRefresh = async () => {
     if (refreshing) return;
     setRefreshing(true);
     try {
-      if (typeof window !== 'undefined') {
-        window.dispatchEvent(new CustomEvent('app:refresh'));
-      }
+      window.dispatchEvent(new CustomEvent('app:refresh'));
       await queryClient.invalidateQueries();
-    } catch (error) {
-      console.error('Refresh app error:', error);
     } finally {
       setRefreshing(false);
+      setMenuOpen(false);
     }
   };
 
   return (
     <SidebarProvider>
-      <div className="flex min-h-screen w-full smooth-scroll bg-background text-foreground">
+      <div className="flex min-h-screen w-full bg-background text-foreground">
         <AppSidebar />
-        
-        <div className="flex-1 flex flex-col min-w-0">
-          {/* Mobile sticky header with improved design */}
-          <header className="mobile-sticky h-14 sm:h-16 border-b bg-card/95 backdrop-blur-md flex items-center justify-between px-3 sm:px-4 lg:px-6">
-            <div className="flex items-center gap-2 sm:gap-3 min-w-0">
-              <SidebarTrigger className="touch-target p-2 hover:bg-muted/50 rounded-md transition-colors lg:hidden">
-                <Menu className="h-5 w-5" />
-              </SidebarTrigger>
-              
-              <div className="flex items-center gap-2 min-w-0 lg:hidden">
-                <Flame className="h-5 w-5 sm:h-6 sm:w-6 text-primary fill-primary flex-shrink-0" />
-                <div className="min-w-0">
-                  <h1 className="text-lg sm:text-xl font-bold text-foreground truncate">
-                    <span className="hidden sm:inline">Heat Wave Locksmith</span>
-                    <span className="sm:hidden">Heat Wave</span>
-                  </h1>
-                  <p className="text-xs text-muted-foreground hidden lg:block">
-                    Professional Management System
-                  </p>
-                </div>
-              </div>
-            </div>
-            
-            <div className="flex items-center gap-2 sm:gap-3">
-              <span className="hidden lg:inline text-sm font-medium text-muted-foreground">
-                {todayStr}
-              </span>
-              <Button
-                variant="ghost"
-                size="icon"
-                onClick={() => navigate('/inventory')}
-                className="rounded-full relative"
-                title={alertCount > 0 ? `${alertCount} item(s) need attention` : 'No inventory alerts'}
+
+        <div className="flex min-w-0 flex-1 flex-col">
+          <header className="sticky top-0 z-40 flex h-14 items-center justify-between border-b border-border bg-shell px-3 text-shell-foreground sm:px-4 lg:px-6">
+            <Link to="/" className="flex min-w-0 items-center gap-2 md:hidden">
+              <Flame className="h-5 w-5 flex-shrink-0 text-[#F26B2A] fill-[#F26B2A]" aria-hidden />
+              <span className="truncate font-narrow text-xl font-bold">Heat Wave</span>
+            </Link>
+            <span className="hidden font-narrow text-[15px] text-shell-muted md:inline">
+              {user?.businessName || 'Heat Wave Locksmith'}
+            </span>
+
+            <div className="flex items-center gap-1">
+              <Link
+                to="/inventory?tab=reorder"
+                className={`${headerButton} relative`}
+                aria-label={reorderCount > 0 ? `${reorderCount} parts to reorder` : 'Stock: nothing to reorder'}
               >
-                <Bell className="h-5 w-5" />
-                {alertCount > 0 && (
-                  <Badge className="absolute -top-1 -right-1 h-5 min-w-5 px-1 flex items-center justify-center rounded-full bg-primary text-primary-foreground text-[10px]">
-                    {alertCount > 99 ? '99+' : alertCount}
-                  </Badge>
+                <Bell className="h-5 w-5" aria-hidden />
+                {reorderCount > 0 && (
+                  <span className="absolute right-1 top-1 flex h-5 min-w-5 items-center justify-center rounded-full bg-primary px-1 font-narrow text-xs font-bold tabular-nums text-primary-foreground">
+                    {reorderCount > 99 ? '99+' : reorderCount}
+                  </span>
                 )}
-                <span className="sr-only">Inventory alerts</span>
-              </Button>
-              <Button
-                variant="ghost"
-                size="icon"
-                onClick={handleRefreshApp}
-                disabled={refreshing}
-                className="rounded-full"
-              >
-                <RefreshCw className={`h-5 w-5 ${refreshing ? 'animate-spin' : ''}`} />
-                <span className="sr-only">Refresh</span>
-              </Button>
-              <Button
-                variant="ghost"
-                size="icon"
-                onClick={() => setTheme(theme === 'dark' ? 'light' : 'dark')}
-                className="rounded-full"
-              >
-                <Sun className="h-5 w-5 rotate-0 scale-100 transition-all dark:-rotate-90 dark:scale-0" />
-                <Moon className="absolute h-5 w-5 rotate-90 scale-0 transition-all dark:rotate-0 dark:scale-100" />
-                <span className="sr-only">Toggle theme</span>
-              </Button>
-              <div className="hidden md:flex flex-col items-end">
-                <span className="text-sm font-medium text-foreground">
-                  {`Welcome${user?.businessName ? `, ${user.businessName}` : ''}`}
-                </span>
-              </div>
-              
-              <Button
-                variant="ghost"
-                size="sm"
-                onClick={handleSignOut}
-                className="gap-1 sm:gap-2 responsive-btn touch-target hover:bg-destructive/10 hover:text-destructive transition-colors"
-              >
-                <LogOut className="h-4 w-4" />
-                <span className="hidden sm:inline">Sign Out</span>
-              </Button>
+              </Link>
+
+              <Popover open={menuOpen} onOpenChange={setMenuOpen}>
+                <PopoverTrigger asChild>
+                  <button type="button" className={headerButton} aria-label="Account menu">
+                    <CircleUser className="h-5 w-5" aria-hidden />
+                  </button>
+                </PopoverTrigger>
+                <PopoverContent align="end" className="w-64 p-1">
+                  <div className="border-b border-border px-3 py-2">
+                    <p className="truncate text-sm font-medium">{user?.businessName || 'Heat Wave Locksmith'}</p>
+                    <p className="truncate text-xs text-muted-foreground">{user?.email}</p>
+                  </div>
+                  <div className="py-1">
+                    <Link to="/settings" className={menuItem} onClick={() => setMenuOpen(false)}>
+                      <Settings className="h-4 w-4" aria-hidden /> Settings
+                    </Link>
+                    <Link to="/reports" className={`${menuItem} md:hidden`} onClick={() => setMenuOpen(false)}>
+                      <BarChart3 className="h-4 w-4" aria-hidden /> Reports
+                    </Link>
+                    <button type="button" className={menuItem} onClick={() => setTheme(theme === 'dark' ? 'light' : 'dark')}>
+                      {theme === 'dark' ? <Sun className="h-4 w-4" aria-hidden /> : <Moon className="h-4 w-4" aria-hidden />}
+                      {theme === 'dark' ? 'Light theme' : 'Dark theme'}
+                    </button>
+                    <button type="button" className={menuItem} onClick={handleRefresh} disabled={refreshing}>
+                      <RefreshCw className={`h-4 w-4 ${refreshing ? 'animate-spin' : ''}`} aria-hidden />
+                      {refreshing ? 'Refreshing…' : 'Refresh data'}
+                    </button>
+                  </div>
+                  {!user?.loginDisabled && (
+                    <div className="border-t border-border py-1">
+                      <button type="button" className={`${menuItem} text-destructive`} onClick={handleSignOut}>
+                        <LogOut className="h-4 w-4" aria-hidden /> Sign out
+                      </button>
+                    </div>
+                  )}
+                </PopoverContent>
+              </Popover>
             </div>
           </header>
 
-          {/* Main content with improved mobile layout */}
-          <main className="flex-1 mobile-container py-4 sm:py-6 pb-[calc(6rem+env(safe-area-inset-bottom))] md:pb-6 smooth-scroll overflow-y-auto overflow-x-hidden relative">
-            <div className="max-w-7xl mx-auto">
-              {children}
-            </div>
+          <main className="relative flex-1 overflow-x-hidden pb-[calc(6rem+env(safe-area-inset-bottom))] pt-3 md:pb-8 md:pt-6">
+            <div className="mx-auto max-w-6xl px-3 sm:px-6 lg:px-8">{children}</div>
           </main>
         </div>
-        
-        {/* Bottom Navigation for Mobile */}
+
         <BottomNav />
-        
-        {/* Floating Action Button for Mobile (hidden when bottom nav is active) */}
-        <div className="md:block hidden">
-          <FloatingActionButton />
-        </div>
+        <FloatingActionButton />
       </div>
     </SidebarProvider>
   );

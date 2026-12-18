@@ -22,3 +22,10 @@ bun.lockb
 # Local verification artifacts
 server/work/
 preview-local.mjs
+
+# Local tool files and test leftovers
+.claude/
+.impeccable/
+test.txt
+test-invoice.html
+build-errors.log

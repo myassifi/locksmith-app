@@ -1,4 +1,7 @@
-import { matchesInventorySearch, needsReorder, reorderQuantity } from '@/lib/inventory';
+import { matchesInventorySearch, needsReorder, reorderQuantity, stockLevel } from '@/lib/inventory';
+import { formatCurrency } from '@/lib/format';
+import { toCsv } from '@/lib/csv';
+import { useSearchParams } from 'react-router-dom';
 import { useState, useEffect, useMemo, useRef } from 'react';
 import { Plus, Search, Package2, AlertCircle, RefreshCw, X, DollarSign, TrendingUp, Package, ShoppingCart, ArrowUpDown, Download, AlertTriangle, Grid3x3, List, FileUp, Copy, Sparkles, MoreHorizontal, History } from 'lucide-react';
 import InvoiceUpload from '@/components/invoice/InvoiceUpload';
@@ -20,6 +23,7 @@ import { useInventorySocket } from '@/hooks/useSocket';
 import { InventoryDataTable } from '@/components/inventory/InventoryDataTable';
 import { InventoryGridCard } from '@/components/inventory/InventoryGridCard';
 import { PageShell } from '@/components/mobile/PageShell';
+import { useConfirm } from '@/components/ConfirmDialog';
 import { InventoryFilters } from '@/components/inventory/InventoryFilters';
 
 interface InventoryItem {
@@ -42,6 +46,8 @@ interface InventoryItem {
   year_to?: number;
   created_at?: string;
 }
+
+const KEEP_SUPPLIER = '__keep__';
 
 interface FilterState {
   category: string;
@@ -166,6 +172,7 @@ function guessKeyTypeFromSku(sku: string, description: string) {
 
 export default function InventoryNew() {
   const { user } = useAuth();
+  const { confirm, dialog: confirmDialog } = useConfirm();
   const [inventory, setInventory] = useState<InventoryItem[]>([]);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
@@ -174,7 +181,22 @@ export default function InventoryNew() {
   const requestRef = useRef(0);
   const [loadError, setLoadError] = useState(false);
   const [searchTerm, setSearchTerm] = useState('');
-  const [activeTab, setActiveTab] = useState<'all' | 'low' | 'out' | 'in-stock' | 'reorder'>('all');
+  const [searchParams, setSearchParams] = useSearchParams();
+  const [activeTab, setActiveTabState] = useState<'all' | 'out' | 'reorder'>(() => {
+    const tab = searchParams.get('tab');
+    return tab === 'reorder' || tab === 'out' ? tab : 'all';
+  });
+  // The tab lives in the URL so the header bell and the back button land on the same view.
+  const setActiveTab = (tab: 'all' | 'out' | 'reorder') => {
+    setActiveTabState(tab);
+    const next = new URLSearchParams(searchParams);
+    if (tab === 'all') next.delete('tab'); else next.set('tab', tab);
+    setSearchParams(next, { replace: true });
+  };
+  useEffect(() => {
+    const tab = searchParams.get('tab');
+    setActiveTabState(tab === 'reorder' || tab === 'out' ? tab : 'all');
+  }, [searchParams]);
   const [dialogOpen, setDialogOpen] = useState(false);
   const [editingItem, setEditingItem] = useState<InventoryItem | null>(null);
   const [sortBy, setSortBy] = useState<'name' | 'quantity-high' | 'quantity-low' | 'cost-high' | 'cost-low' | 'low-stock' | 'recently-added'>('name');
@@ -193,7 +215,7 @@ export default function InventoryNew() {
   });
   const [searchSuggestions, setSearchSuggestions] = useState<InventoryItem[]>([]);
   const [showSuggestions, setShowSuggestions] = useState(false);
-  const [viewMode, setViewMode] = useState<'grid' | 'list'>('grid');
+  const [viewMode, setViewMode] = useState<'grid' | 'list'>('list');
   const [importDialogOpen, setImportDialogOpen] = useState(false);
   const [importingPreset, setImportingPreset] = useState(false);
   const [cleanDialogOpen, setCleanDialogOpen] = useState(false);
@@ -375,6 +397,44 @@ export default function InventoryNew() {
     })).sort((a, b) => a.supplier.localeCompare(b.supplier));
   }, [inventory]);
 
+  const reorderRows = () =>
+    reorderGroups.flatMap((group) =>
+      group.items.map((item) => ({
+        supplier: group.supplier,
+        sku: item.sku || '',
+        name: item.item_name || item.sku,
+        current: item.quantity,
+        threshold: item.low_stock_threshold ?? 3,
+        need: reorderQuantity(item),
+        cost: item.cost || 0,
+      }))
+    );
+
+  const copyReorderList = async () => {
+    try {
+      const text = reorderRows()
+        .map((r) => `${r.supplier} | ${r.sku} | ${r.name} | order ${r.need} (have ${r.current}, threshold ${r.threshold})`)
+        .join('\n');
+      await navigator.clipboard.writeText(text);
+      toast({ title: 'Reorder list copied', description: `${reorderRows().length} lines, ready to paste into an order.` });
+    } catch {
+      toast({ title: "Couldn't copy the list", description: 'Your browser blocked the clipboard. Use Download CSV instead.', variant: 'destructive' });
+    }
+  };
+
+  const downloadReorderList = () => {
+    const csv = toCsv([
+      ['Supplier', 'SKU', 'Item', 'On hand', 'Threshold', 'Order', 'Unit cost', 'Estimated cost'],
+      ...reorderRows().map((r) => [r.supplier, r.sku, r.name, r.current, r.threshold, r.need, r.cost, r.need * r.cost]),
+    ]);
+    const url = URL.createObjectURL(new Blob([csv], { type: 'text/csv' }));
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `reorder-list-${new Date().toISOString().split('T')[0]}.csv`;
+    a.click();
+    URL.revokeObjectURL(url);
+  };
+
   const cleanPlan = useMemo(() => {
     const changes: Array<{ id: string; sku: string; name: string; updates: Record<string, any> }> = [];
     const skuCounts = new Map<string, number>();
@@ -478,14 +538,8 @@ export default function InventoryNew() {
     // Tab filter
     if (activeTab !== 'all') {
       filtered = filtered.filter(item => {
-        const threshold = item.low_stock_threshold ?? 3;
-        if (activeTab === 'low') return item.quantity <= threshold && item.quantity > 0;
-        if (activeTab === 'out') return item.quantity === 0;
-        if (activeTab === 'in-stock') return item.quantity > threshold;
-        if (activeTab === 'reorder') {
-          // Smart reorder logic: items at or below threshold OR out of stock
-          return needsReorder(item);
-        }
+        if (activeTab === 'out') return stockLevel(item) === 'out';
+        if (activeTab === 'reorder') return needsReorder(item);
         return true;
       });
     }
@@ -677,22 +731,26 @@ export default function InventoryNew() {
   };
 
   const handleDelete = async (id: string) => {
-    if (!confirm('Are you sure you want to delete this item?')) return;
+    const item = inventory.find((i) => i.id === id);
+    const name = item?.item_name || item?.sku || 'this part';
+    const ok = await confirm({
+      title: `Delete ${name}?`,
+      description: `It leaves your stock list and its ${item?.quantity ?? 0} units are written off. Past jobs and stock history are kept. Importing an invoice with the same SKU brings it back.`,
+      confirmLabel: 'Delete part',
+      destructive: true,
+    });
+    if (!ok) return;
 
     try {
       await api.deleteInventoryItem(id);
-
-      toast({
-        title: "Success",
-        description: "Item deleted",
-      });
+      toast({ title: 'Part deleted', description: name });
       await loadInventory();
     } catch (error) {
       console.error('Delete error:', error);
       toast({
-        title: "Error",
-        description: error instanceof Error ? error.message : "Failed to delete item",
-        variant: "destructive"
+        title: "Couldn't delete the part",
+        description: error instanceof Error ? error.message : 'Check your connection and try again.',
+        variant: 'destructive',
       });
     }
   };
@@ -1017,10 +1075,7 @@ export default function InventoryNew() {
         item.fcc_id || ''
       ]);
 
-      const csvContent = [
-        headers.join(','),
-        ...rows.map(row => row.map(cell => `"${cell}"`).join(','))
-      ].join('\n');
+      const csvContent = toCsv([headers, ...rows]);
 
       const blob = new Blob([csvContent], { type: 'text/csv' });
       const url = window.URL.createObjectURL(blob);
@@ -1046,8 +1101,12 @@ export default function InventoryNew() {
 
   return (
     <PageShell
-      title="Inventory"
-      subtitle="Find the right key. Know what’s in stock."
+      title="Stock"
+      subtitle={
+        loading
+          ? 'Loading your van…'
+          : `${inventory.length} parts · ${inventoryStats.totalItems} units · ${formatCurrency(inventoryStats.totalValue)} at cost`
+      }
       actions={
         <>
           {bulkEditMode && selectedItems.length > 0 ? (
@@ -1139,9 +1198,9 @@ export default function InventoryNew() {
                   </Button>
                 </PopoverContent>
               </Popover>
-              <Button onClick={() => { resetForm(); setDialogOpen(true); }} className="gap-2 touch-target">
+              <Button onClick={() => { resetForm(); setDialogOpen(true); }} className="hidden gap-2 md:inline-flex">
                 <Plus className="h-4 w-4" />
-                <span>Add item</span>
+                <span>Add part</span>
               </Button>
               <InvoiceUpload onComplete={loadInventory} open={invoiceOpen} onOpenChange={setInvoiceOpen} hideTrigger />
             </>
@@ -1149,215 +1208,60 @@ export default function InventoryNew() {
         </>
       }
       tabs={
-        <div className="space-y-4">
-          <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
-            {[
-              { label: 'Stocked units', value: inventoryStats.totalItems, detail: `${inventory.length} inventory items` },
-              { label: 'Inventory cost', value: `$${inventoryStats.totalValue.toLocaleString(undefined, { maximumFractionDigits: 0 })}`, detail: 'At purchase cost' },
-              { label: 'Low stock', value: inventoryStats.lowStock, detail: 'At or below your threshold' },
-              { label: 'Out of stock', value: inventoryStats.outOfStock, detail: 'No units available' },
-            ].map(metric => (
-              <div key={metric.label} className="rounded-xl border bg-card px-4 py-4 sm:px-5">
-                <p className="text-xs font-medium text-muted-foreground">{metric.label}</p>
-                <p className="mt-2 text-2xl font-semibold tracking-tight tabular-nums">{loading ? '—' : metric.value}</p>
-                <p className="mt-1 text-xs text-muted-foreground">{metric.detail}</p>
-              </div>
-            ))}
-          </div>
-
-          {/* Reorder Suggestions Banner */}
-          {activeTab === 'reorder' && filteredInventory.length > 0 && (
-            <Alert className="border-primary bg-primary/10 dark:bg-primary/20">
-              <ShoppingCart className="h-5 w-5 text-primary" />
-              <div className="flex items-center justify-between flex-1">
-                <div>
-                  <AlertTitle className="text-primary">Reorder Suggestions</AlertTitle>
-                  <AlertDescription className="text-primary/80">
-                    {filteredInventory.length} item{filteredInventory.length > 1 ? 's' : ''} need{filteredInventory.length === 1 ? 's' : ''} reordering based on stock thresholds.
-                    {inventoryStats.outOfStock > 0 && ` ${inventoryStats.outOfStock} completely out of stock.`}
-                  </AlertDescription>
-                </div>
-                <div className="flex items-center gap-2">
-                  <Button variant="outline" size="sm" onClick={() => setReorderListOpen(true)} className="bg-white dark:bg-gray-800">
-                    <ShoppingCart className="h-4 w-4 mr-1" />
-                    Review List
-                  </Button>
-                  <Button
-                    variant="outline"
-                    size="sm"
-                    onClick={async () => {
-                      try {
-                        const reorderList = filteredInventory.map(item => {
-                          const threshold = item.low_stock_threshold ?? 3;
-                          const need = reorderQuantity(item);
-                          const unitCost = item.cost || 0;
-                          return {
-                            sku: item.sku,
-                            name: item.item_name || item.sku,
-                            current: item.quantity,
-                            threshold,
-                            need,
-                            supplier: item.supplier || 'N/A',
-                            cost: unitCost,
-                            estimatedCost: need * unitCost,
-                          };
-                        });
-
-                        const text = reorderList
-                          .sort((a, b) => a.supplier.localeCompare(b.supplier))
-                          .map(i => `${i.supplier} | ${i.sku} | ${i.name} | Need ${i.need} (have ${i.current}, threshold ${i.threshold})`)
-                          .join('\n');
-
-                        await navigator.clipboard.writeText(text);
-                        toast({ title: 'Copied', description: 'Reorder list copied to clipboard' });
-                      } catch (err) {
-                        console.error('Copy reorder list failed:', err);
-                        toast({ title: 'Error', description: 'Failed to copy reorder list', variant: 'destructive' });
-                      }
-                    }}
-                    className="bg-white dark:bg-gray-800"
-                  >
-                    <Copy className="h-4 w-4 mr-1" />
-                    Copy List
-                  </Button>
-                  <Button
-                    variant="outline"
-                    size="sm"
-                    onClick={() => {
-                      // Export reorder list
-                      const reorderList = filteredInventory.map(item => ({
-                        sku: item.sku,
-                        name: item.item_name || item.sku,
-                        current: item.quantity,
-                        threshold: item.low_stock_threshold ?? 3,
-                        need: reorderQuantity(item),
-                        supplier: item.supplier || 'N/A',
-                        cost: item.cost || 0,
-                        estimatedCost: reorderQuantity(item) * (item.cost || 0)
-                      }));
-
-                      const csvEscape = (v: unknown) => {
-                        const s = String(v ?? '');
-                        return `"${s.replace(/"/g, '""')}"`;
-                      };
-
-                      const csv = [
-                        ['SKU', 'Item Name', 'Current Qty', 'Threshold', 'Need', 'Supplier', 'Unit Cost', 'Estimated Cost'],
-                        ...reorderList.map(i => [i.sku, i.name, i.current, i.threshold, i.need, i.supplier, i.cost, i.estimatedCost])
-                      ].map(row => row.map(csvEscape).join(',')).join('\n');
-                      const blob = new Blob([csv], { type: 'text/csv' });
-                      const url = URL.createObjectURL(blob);
-                      const a = document.createElement('a');
-                      a.href = url;
-                      a.download = `reorder-list-${new Date().toISOString().split('T')[0]}.csv`;
-                      a.click();
-                      toast({ title: 'Success', description: 'Reorder list exported' });
-                    }}
-                    className="bg-white dark:bg-gray-800"
-                  >
-                    <Download className="h-4 w-4 mr-1" />
-                    Export List
-                  </Button>
-                </div>
-              </div>
-            </Alert>
-          )}
-
-          {/* Search Bar & Sort */}
-          <div className="flex gap-2 flex-wrap">
-            <div className="relative flex-1 min-w-[180px]">
-              <Search className="absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-muted-foreground pointer-events-none z-10" />
+        <div className="space-y-3">
+          {/* Search, filters, sort */}
+          <div className="flex flex-wrap gap-2">
+            <div className="relative min-w-[200px] flex-1">
+              <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" aria-hidden />
               <Input
-                aria-label="Search inventory"
-                placeholder="Search name, SKU, FCC ID or vehicle…"
+                type="search"
+                aria-label="Search stock"
+                placeholder="Search vehicle, SKU, FCC ID or supplier"
                 value={searchTerm}
-                onChange={(e) => {
-                  const value = e.target.value;
-                  setSearchTerm(value);
-                  updateSearchSuggestions(value);
-                }}
-                onFocus={() => {
-                  if (searchTerm) updateSearchSuggestions(searchTerm);
-                }}
-                onBlur={() => {
-                  // Delay to allow click on suggestion
-                  setTimeout(() => setShowSuggestions(false), 200);
-                }}
-                className="pl-10 h-11 bg-card"
+                onChange={(e) => setSearchTerm(e.target.value)}
+                className="h-11 bg-card pl-10"
               />
-              
-              {/* Search Suggestions Dropdown */}
-              {showSuggestions && searchSuggestions.length > 0 && (
-                <div className="absolute top-full left-0 right-0 mt-1 bg-popover border rounded-lg shadow-lg z-50 max-h-64 overflow-y-auto">
-                  {searchSuggestions.map((item) => (
-                    <div
-                      key={item.id}
-                      className="p-3 hover:bg-muted cursor-pointer border-b last:border-b-0 transition-colors"
-                      onClick={() => {
-                        setSearchTerm(item.item_name || item.sku);
-                        setShowSuggestions(false);
-                      }}
-                    >
-                      <div className="flex items-center justify-between">
-                        <div className="flex-1">
-                          <p className="font-medium text-sm">{item.item_name || 'Unnamed Item'}</p>
-                          <p className="text-xs text-muted-foreground">SKU: {item.sku}</p>
-                          {item.fcc_id && (
-                            <p className="text-xs text-muted-foreground">FCC: {item.fcc_id}</p>
-                          )}
-                        </div>
-                        <div className="text-right">
-                          <Badge variant={item.quantity <= (item.low_stock_threshold ?? 3) ? 'destructive' : 'secondary'}>
-                            Qty: {item.quantity}
-                          </Badge>
-                        </div>
-                      </div>
-                    </div>
-                  ))}
-                </div>
-              )}
             </div>
-
-              <InventoryFilters
-                filters={filters}
-                onFilterChange={(newFilters) => setFilters({ ...filters, ...newFilters })}
-                onReset={clearFilters}
-                suppliers={uniqueSuppliers}
-                makes={uniqueMakes}
-                categories={uniqueCategories}
-              />
+            <InventoryFilters
+              filters={filters}
+              onFilterChange={(newFilters) => setFilters({ ...filters, ...newFilters })}
+              onReset={clearFilters}
+              suppliers={uniqueSuppliers}
+              makes={uniqueMakes}
+              categories={uniqueCategories}
+            />
             <Select value={sortBy} onValueChange={(value: any) => setSortBy(value)}>
-              <SelectTrigger className="w-[150px] sm:w-[180px]">
-                <ArrowUpDown className="h-4 w-4 mr-1" />
+              <SelectTrigger className="h-11 w-auto min-w-[170px] gap-2" aria-label="Sort stock">
+                <ArrowUpDown className="mr-1 h-4 w-4" aria-hidden />
                 <SelectValue />
               </SelectTrigger>
               <SelectContent>
-                <SelectItem value="name">Name A-Z</SelectItem>
-                <SelectItem value="recently-added">Recently Added</SelectItem>
-                <SelectItem value="quantity-high">Qty: High-Low</SelectItem>
-                <SelectItem value="quantity-low">Qty: Low-High</SelectItem>
-                <SelectItem value="cost-high">Cost: High-Low</SelectItem>
-                <SelectItem value="cost-low">Cost: Low-High</SelectItem>
-                <SelectItem value="low-stock">Low Stock First</SelectItem>
+                <SelectItem value="name">Name A–Z</SelectItem>
+                <SelectItem value="low-stock">Low stock first</SelectItem>
+                <SelectItem value="quantity-low">Fewest on hand</SelectItem>
+                <SelectItem value="quantity-high">Most on hand</SelectItem>
+                <SelectItem value="recently-added">Recently added</SelectItem>
+                <SelectItem value="cost-high">Cost: high to low</SelectItem>
+                <SelectItem value="cost-low">Cost: low to high</SelectItem>
               </SelectContent>
             </Select>
-
-            {/* View Toggle - Desktop Only */}
-            <div className="hidden lg:flex items-center gap-1 border rounded-lg p-1">
+            <div className="hidden items-center border border-input lg:flex" role="group" aria-label="View">
               <Button
                 variant={viewMode === 'grid' ? 'secondary' : 'ghost'}
-                size="sm"
-                className="h-7 px-2"
+                size="icon"
+                className="h-11 w-11 rounded-none"
                 aria-label="Card view"
+                aria-pressed={viewMode === 'grid'}
                 onClick={() => setViewMode('grid')}
               >
                 <Grid3x3 className="h-4 w-4" />
               </Button>
               <Button
                 variant={viewMode === 'list' ? 'secondary' : 'ghost'}
-                size="sm"
-                className="h-7 px-2"
+                size="icon"
+                className="h-11 w-11 rounded-none"
                 aria-label="Table view"
+                aria-pressed={viewMode === 'list'}
                 onClick={() => setViewMode('list')}
               >
                 <List className="h-4 w-4" />
@@ -1365,73 +1269,78 @@ export default function InventoryNew() {
             </div>
           </div>
 
-          {/* Active Filters */}
+          {/* Active filters: each chip removes itself */}
           {activeFiltersCount > 0 && (
-            <div className="flex items-center gap-2 flex-wrap">
-              {filters.category !== 'all' && (
-                <Badge variant="secondary" className="gap-1">
-                  Category: {filters.category}
-                  <X className="h-3 w-3 cursor-pointer touch-target" onClick={() => setFilters({ ...filters, category: 'all' })} />
-                </Badge>
-              )}
-              {filters.make !== 'all' && (
-                <Badge variant="secondary" className="gap-1">
-                  Make: {filters.make}
-                  <X className="h-3 w-3 cursor-pointer touch-target" onClick={() => setFilters({ ...filters, make: 'all' })} />
-                </Badge>
-              )}
-              {filters.supplier !== 'all' && (
-                <Badge variant="secondary" className="gap-1">
-                  Supplier: {filters.supplier}
-                  <X className="h-3 w-3 cursor-pointer touch-target" onClick={() => setFilters({ ...filters, supplier: 'all' })} />
-                </Badge>
-              )}
-              {filters.fccId && (
-                <Badge variant="secondary" className="gap-1">
-                  FCC ID: {filters.fccId}
-                  <X className="h-3 w-3 cursor-pointer touch-target" onClick={() => setFilters({ ...filters, fccId: '' })} />
-                </Badge>
-              )}
-              <Button variant="ghost" size="sm" onClick={clearFilters} className="touch-target">
+            <div className="flex flex-wrap items-center gap-2">
+              {([
+                ['category', 'Category', filters.category !== 'all' ? filters.category : '', 'all'],
+                ['make', 'Make', filters.make !== 'all' ? filters.make : '', 'all'],
+                ['supplier', 'Supplier', filters.supplier !== 'all' ? filters.supplier : '', 'all'],
+                ['fccId', 'FCC ID', filters.fccId, ''],
+              ] as const).filter(([, , value]) => value).map(([key, label, value, empty]) => (
+                <button
+                  key={key}
+                  type="button"
+                  onClick={() => setFilters({ ...filters, [key]: empty })}
+                  aria-label={`Remove ${label} filter: ${value}`}
+                  className="inline-flex h-9 items-center gap-1.5 border border-input bg-card px-3 text-sm hover:bg-accent"
+                >
+                  {label}: {value}
+                  <X className="h-3.5 w-3.5" aria-hidden />
+                </button>
+              ))}
+              <Button variant="ghost" size="sm" onClick={clearFilters}>
                 Clear all
               </Button>
             </div>
           )}
 
-          {/* Tabs */}
-          <Tabs value={activeTab} onValueChange={(v) => setActiveTab(v as any)} className="w-full">
-            <TabsList className="w-full justify-start gap-1 overflow-x-auto h-auto min-h-11 bg-transparent border-b rounded-none p-0 pb-2">
-              <TabsTrigger value="all" className="gap-2 whitespace-nowrap shrink-0">
-                All <Badge variant="secondary" className="ml-1 shrink-0">{stats.all}</Badge>
-              </TabsTrigger>
-              <TabsTrigger value="reorder" className="gap-2 whitespace-nowrap shrink-0">
-                <ShoppingCart className="h-3 w-3" />
-                Reorder <Badge variant="secondary" className="ml-1 shrink-0 bg-amber-100 text-amber-800 border-amber-200 dark:bg-amber-950 dark:text-amber-400">{stats.reorder}</Badge>
-              </TabsTrigger>
-              <TabsTrigger value="low" className="gap-2 whitespace-nowrap shrink-0">
-                Low <Badge variant="secondary" className="ml-1 shrink-0 bg-amber-100 text-amber-800 border-amber-200 dark:bg-amber-950 dark:text-amber-400">{stats.low}</Badge>
-              </TabsTrigger>
-              <TabsTrigger value="out" className="gap-2 whitespace-nowrap shrink-0">
-                Out <Badge variant="destructive" className="ml-1 shrink-0">{stats.out}</Badge>
-              </TabsTrigger>
-              <TabsTrigger value="in-stock" className="gap-2 whitespace-nowrap shrink-0">
-                In Stock <Badge variant="secondary" className="ml-1 shrink-0 bg-green-100 text-green-800 border-green-200 dark:bg-green-950 dark:text-green-400">{stats.inStock}</Badge>
-              </TabsTrigger>
+          {/* Three views of the same list; the counts are the stock summary */}
+          <Tabs value={activeTab} onValueChange={(v) => setActiveTab(v as typeof activeTab)} className="w-full">
+            <TabsList className="h-auto w-full justify-start gap-0 rounded-none border-b border-border bg-transparent p-0">
+              {([
+                ['all', 'All', stats.all, ''],
+                ['reorder', 'Needs reorder', stats.reorder, 'text-warning'],
+                ['out', 'Out', stats.out, 'text-destructive'],
+              ] as const).map(([value, label, count, tone]) => (
+                <TabsTrigger
+                  key={value}
+                  value={value}
+                  className="h-11 gap-2 rounded-none border-b-[3px] border-transparent px-4 font-narrow text-[15px] data-[state=active]:border-primary data-[state=active]:text-foreground data-[state=active]:bg-transparent data-[state=active]:shadow-none"
+                >
+                  {label}
+                  <span className={`tabular-nums ${count > 0 ? tone : ''}`}>{count}</span>
+                </TabsTrigger>
+              ))}
             </TabsList>
           </Tabs>
+
+          {activeTab === 'reorder' && stats.reorder > 0 && (
+            <div className="plate flex flex-wrap items-center justify-between gap-3 px-4 py-3">
+              <p className="text-sm">
+                <span className="font-medium">{stats.reorder} {stats.reorder === 1 ? 'part' : 'parts'} at or under their threshold</span>
+                {stats.out > 0 && <span className="text-muted-foreground">, {stats.out} out</span>}
+                <span className="text-muted-foreground">. Grouped by supplier, ready to order.</span>
+              </p>
+              <Button onClick={() => setReorderListOpen(true)} className="gap-2">
+                <ShoppingCart className="h-4 w-4" aria-hidden />
+                Reorder list
+              </Button>
+            </div>
+          )}
         </div>
       }
     >
       {/* Content */}
       {loadError && <Alert variant="destructive" className="mb-4"><AlertTitle>Inventory couldn’t refresh</AlertTitle><AlertDescription>Your last loaded items are still shown. <Button variant="link" onClick={loadInventory}>Try again</Button></AlertDescription></Alert>}
       <div className="flex items-center justify-between text-sm text-muted-foreground pb-3" aria-live="polite">
-        <span>{filteredInventory.length} of {inventory.length} items</span>
+        <span>{filteredInventory.length} of {inventory.length} parts</span>
         <span className="hidden sm:inline">Search by vehicle, part or supplier</span>
       </div>
       {loading ? (
         <div className="space-y-4">
           {[...Array(5)].map((_, i) => (
-            <Skeleton key={i} className="h-48 rounded-2xl" />
+            <Skeleton key={i} className="h-40 rounded-sm" />
           ))}
         </div>
       ) : filteredInventory.length === 0 ? (
@@ -1466,7 +1375,7 @@ export default function InventoryNew() {
                 type="checkbox"
                 checked={filteredInventory.every(item => selectedItems.includes(item.id))}
                 onChange={toggleSelectAll}
-                className="h-4 w-4 rounded border-gray-300"
+                className="h-5 w-5 accent-[hsl(var(--primary))]"
               />
               <span className="text-sm font-medium">
                 {filteredInventory.every(item => selectedItems.includes(item.id)) ? 'Deselect All' : 'Select All'}
@@ -1476,9 +1385,9 @@ export default function InventoryNew() {
           )}
 
           {viewMode === 'list' && !bulkEditMode ? (
-            <div className="hidden lg:block"><InventoryDataTable data={filteredInventory} showReorderNeed={activeTab === 'reorder'} onQuantityChange={handleQuantityChange} onEdit={handleEdit} onDelete={handleDelete} /></div>
+            <div className="hidden lg:block"><InventoryDataTable data={filteredInventory} showReorderNeed={activeTab === 'reorder'} onAdjust={openAdjustment} onEdit={handleEdit} onDelete={handleDelete} /></div>
           ) : null}
-          <div className={`grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-3 2xl:grid-cols-4 gap-4 ${viewMode === 'list' && !bulkEditMode ? 'lg:hidden' : ''}`}>
+          <div className={`grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-3 gap-3 ${viewMode === 'list' && !bulkEditMode ? 'lg:hidden' : ''}`}>
             {filteredInventory.map(item => (
               <div key={item.id} className="min-w-0">
                 {bulkEditMode && <label className="flex items-center gap-2 py-2 text-sm"><input type="checkbox" checked={selectedItems.includes(item.id)} onChange={() => toggleItemSelection(item.id)} />Select {item.item_name || item.sku}</label>}
@@ -1587,16 +1496,15 @@ export default function InventoryNew() {
           <form onSubmit={handleSubmit} className="space-y-0">
             <div className="grid gap-5 px-5 py-5 sm:px-6">
               {/* Section 1: Vehicle Information */}
-              <div className="space-y-4 rounded-xl border bg-card p-4">
-                <h3 className="font-medium flex items-center gap-2 text-foreground">
-                  <div className="h-6 w-6 rounded-full bg-primary flex items-center justify-center text-xs font-bold text-primary-foreground">1</div>
-                  <span className="text-primary">Vehicle Compatibility</span>
+              <div className="plate space-y-4 p-4">
+                <h3 className="font-narrow text-lg font-bold">
+                  <span>Fits which vehicles</span>
                 </h3>
                 <div className="grid md:grid-cols-2 gap-4">
                   <div>
-                    <Label>Make (optional)</Label>
+                    <Label htmlFor="stock-field-1">Make (optional)</Label>
                     <Select value={formData.make} onValueChange={(value) => setFormData({ ...formData, make: value })}>
-                      <SelectTrigger>
+                      <SelectTrigger id="stock-field-1">
                         <SelectValue placeholder="Select make" />
                       </SelectTrigger>
                       <SelectContent>
@@ -1607,8 +1515,8 @@ export default function InventoryNew() {
                     </Select>
                   </div>
                   <div>
-                    <Label>Model (optional)</Label>
-                    <Input
+                    <Label htmlFor="stock-field-2">Model (optional)</Label>
+                    <Input id="stock-field-2"
                       aria-label="Model"
                       value={formData.model}
                       onChange={(e) => setFormData({ ...formData, model: e.target.value })}
@@ -1618,9 +1526,9 @@ export default function InventoryNew() {
                 </div>
                 <div className="grid grid-cols-2 gap-4">
                   <div>
-                    <Label>Year From</Label>
+                    <Label htmlFor="stock-field-3">Year From</Label>
                     <Select value={formData.year_from} onValueChange={(value) => setFormData({ ...formData, year_from: value })}>
-                      <SelectTrigger>
+                      <SelectTrigger id="stock-field-3">
                         <SelectValue placeholder="Year" />
                       </SelectTrigger>
                       <SelectContent>
@@ -1631,9 +1539,9 @@ export default function InventoryNew() {
                     </Select>
                   </div>
                   <div>
-                    <Label>Year To</Label>
+                    <Label htmlFor="stock-field-4">Year To</Label>
                     <Select value={formData.year_to} onValueChange={(value) => setFormData({ ...formData, year_to: value })}>
-                      <SelectTrigger>
+                      <SelectTrigger id="stock-field-4">
                         <SelectValue placeholder="Year" />
                       </SelectTrigger>
                       <SelectContent>
@@ -1645,8 +1553,8 @@ export default function InventoryNew() {
                   </div>
                 </div>
                 <div>
-                  <Label>Item name</Label>
-                  <Input
+                  <Label htmlFor="stock-field-5">Item name</Label>
+                  <Input id="stock-field-5"
                     aria-label="Item name"
                       value={formData.item_name}
                     onChange={(e) => setFormData({ ...formData, item_name: e.target.value })}
@@ -1658,16 +1566,15 @@ export default function InventoryNew() {
               </div>
 
               {/* Section 2: Key Details */}
-              <div className="space-y-4 rounded-xl border bg-card p-4">
-                <h3 className="font-medium flex items-center gap-2 text-foreground">
-                  <div className="h-6 w-6 rounded-full bg-primary flex items-center justify-center text-xs font-bold text-primary-foreground">2</div>
-                  <span className="text-primary">Key Details</span>
+              <div className="plate space-y-4 p-4">
+                <h3 className="font-narrow text-lg font-bold">
+                  <span>Key details</span>
                 </h3>
                 <div className="grid md:grid-cols-2 gap-4">
                   <div>
-                    <Label>Category *</Label>
+                    <Label htmlFor="stock-field-6">Category *</Label>
                     <Select value={formData.category} onValueChange={(value) => setFormData({ ...formData, category: value })}>
-                      <SelectTrigger>
+                      <SelectTrigger id="stock-field-6">
                         <SelectValue />
                       </SelectTrigger>
                       <SelectContent>
@@ -1678,8 +1585,8 @@ export default function InventoryNew() {
                     </Select>
                   </div>
                   <div>
-                    <Label>FCC ID</Label>
-                    <Input
+                    <Label htmlFor="stock-field-7">FCC ID</Label>
+                    <Input id="stock-field-7"
                       aria-label="FCC ID"
                       value={formData.fcc_id}
                       onChange={(e) => {
@@ -1696,8 +1603,8 @@ export default function InventoryNew() {
                   </div>
                 </div>
                 <div>
-                  <Label>Chip Type</Label>
-                  <Input
+                  <Label htmlFor="stock-field-8">Chip Type</Label>
+                  <Input id="stock-field-8"
                     aria-label="Chip type"
                       value={formData.key_type}
                     onChange={(e) => setFormData({ ...formData, key_type: e.target.value })}
@@ -1707,15 +1614,14 @@ export default function InventoryNew() {
               </div>
 
               {/* Section 3: Inventory Information */}
-              <div className="space-y-4 rounded-xl border bg-card p-4">
-                <h3 className="font-medium flex items-center gap-2 text-foreground">
-                  <div className="h-6 w-6 rounded-full bg-primary flex items-center justify-center text-xs font-bold text-primary-foreground">3</div>
-                  <span className="text-primary">Stock & Pricing</span>
+              <div className="plate space-y-4 p-4">
+                <h3 className="font-narrow text-lg font-bold">
+                  <span>Stock and cost</span>
                 </h3>
                 <div className="grid md:grid-cols-2 gap-4">
                   <div>
-                    <Label>SKU *</Label>
-                    <Input
+                    <Label htmlFor="stock-field-9">SKU *</Label>
+                    <Input id="stock-field-9"
                       aria-label="SKU"
                       value={formData.sku}
                       onChange={(e) => {
@@ -1732,9 +1638,9 @@ export default function InventoryNew() {
                     )}
                   </div>
                   <div>
-                    <Label>Supplier</Label>
+                    <Label htmlFor="stock-field-10">Supplier</Label>
                     <Select value={formData.supplier} onValueChange={(value) => setFormData({ ...formData, supplier: value })}>
-                      <SelectTrigger>
+                      <SelectTrigger id="stock-field-10">
                         <SelectValue placeholder="Select supplier" />
                       </SelectTrigger>
                       <SelectContent>
@@ -1747,8 +1653,8 @@ export default function InventoryNew() {
                 </div>
                 <div className="grid gap-4 sm:grid-cols-3">
                   <div>
-                    <Label>Quantity *</Label>
-                    <Input
+                    <Label htmlFor="stock-field-11">Quantity *</Label>
+                    <Input id="stock-field-11"
                       type="number"
                       aria-label="Quantity"
                       value={formData.quantity}
@@ -1758,8 +1664,8 @@ export default function InventoryNew() {
                     />
                   </div>
                   <div>
-                    <Label>Unit Cost</Label>
-                    <Input
+                    <Label htmlFor="stock-field-12">Unit Cost</Label>
+                    <Input id="stock-field-12"
                       type="number"
                       step="0.01"
                       aria-label="Unit cost"
@@ -1769,8 +1675,8 @@ export default function InventoryNew() {
                     />
                   </div>
                   <div>
-                    <Label>Low Stock</Label>
-                    <Input
+                    <Label htmlFor="stock-field-13">Low Stock</Label>
+                    <Input id="stock-field-13"
                       type="number"
                       aria-label="Low stock threshold"
                       value={formData.low_stock_threshold}
@@ -1797,13 +1703,24 @@ export default function InventoryNew() {
       <Dialog open={reorderListOpen} onOpenChange={setReorderListOpen}>
         <DialogContent className="max-w-2xl max-h-[85vh] overflow-y-auto">
           <DialogHeader>
-            <DialogTitle>Supplier Reorder List</DialogTitle>
-            <DialogDescription>Grouped by supplier so you can place orders quickly. Use Receive stock when an order arrives.</DialogDescription>
+            <DialogTitle>Reorder list</DialogTitle>
+            <DialogDescription>Grouped by supplier. Tap Receive stock when an order arrives.</DialogDescription>
           </DialogHeader>
-          <div className="space-y-5">
+          <div className="flex flex-wrap gap-2">
+            <Button variant="outline" onClick={copyReorderList} className="gap-2" disabled={reorderGroups.length === 0}>
+              <Copy className="h-4 w-4" aria-hidden /> Copy list
+            </Button>
+            <Button variant="outline" onClick={downloadReorderList} className="gap-2" disabled={reorderGroups.length === 0}>
+              <Download className="h-4 w-4" aria-hidden /> Download CSV
+            </Button>
+          </div>
+          {reorderGroups.length === 0 && (
+            <p className="py-6 text-center text-sm text-muted-foreground">Nothing is at or under its threshold. Nothing to order.</p>
+          )}
+          <div className="space-y-4">
             {reorderGroups.map((group) => (
-              <section key={group.supplier} className="rounded-xl border">
-                <div className="flex items-center justify-between border-b bg-muted/40 px-4 py-3">
+              <section key={group.supplier} className="plate">
+                <div className="flex items-center justify-between border-b border-border bg-muted/50 px-4 py-3">
                   <div><h3 className="font-semibold">{group.supplier}</h3><p className="text-xs text-muted-foreground">{group.items.length} item{group.items.length === 1 ? '' : 's'} · est. ${group.estimatedCost.toFixed(2)}</p></div>
                 </div>
                 <div className="divide-y">
@@ -1828,10 +1745,10 @@ export default function InventoryNew() {
           </DialogHeader>
           <div className="space-y-4">
             <div>
-              <Label>Direction</Label>
-              <div className="grid grid-cols-2 gap-2 mt-1">
-                <Button type="button" variant={adjustDirection === 'add' ? 'default' : 'outline'} onClick={() => { setAdjustDirection('add'); setAdjustReason('purchased'); }}>Add stock</Button>
-                <Button type="button" variant={adjustDirection === 'remove' ? 'default' : 'outline'} onClick={() => { setAdjustDirection('remove'); setAdjustReason('used'); }}>Remove stock</Button>
+              <p id="adjust-direction" className="text-sm font-medium">Direction</p>
+              <div role="group" aria-labelledby="adjust-direction" className="grid grid-cols-2 gap-2 mt-1">
+                <Button type="button" aria-pressed={adjustDirection === 'add'} variant={adjustDirection === 'add' ? 'default' : 'outline'} onClick={() => { setAdjustDirection('add'); setAdjustReason('purchased'); }}>Add stock</Button>
+                <Button type="button" aria-pressed={adjustDirection === 'remove'} variant={adjustDirection === 'remove' ? 'default' : 'outline'} onClick={() => { setAdjustDirection('remove'); setAdjustReason('used'); }}>Remove stock</Button>
               </div>
             </div>
             <div>
@@ -1839,9 +1756,9 @@ export default function InventoryNew() {
               <Input id="adjust-amount" type="number" min="1" step="1" value={adjustAmount} onChange={(event) => setAdjustAmount(event.target.value)} />
             </div>
             <div>
-              <Label>Reason</Label>
+              <Label htmlFor="stock-field-14">Reason</Label>
               <Select value={adjustReason} onValueChange={setAdjustReason}>
-                <SelectTrigger aria-label="Adjustment reason"><SelectValue /></SelectTrigger>
+                <SelectTrigger id="stock-field-14" aria-label="Adjustment reason"><SelectValue /></SelectTrigger>
                 <SelectContent>
                   {adjustDirection === 'add' ? <>
                     <SelectItem value="purchased">Purchased</SelectItem>
@@ -1885,7 +1802,7 @@ export default function InventoryNew() {
                   <p className="text-xs text-muted-foreground">{new Date(movement.createdAt).toLocaleString()}</p>
                 </div>
                 <div className="text-right shrink-0">
-                  <p className={`font-semibold tabular-nums ${movement.delta > 0 ? 'text-emerald-600' : 'text-destructive'}`}>{movement.delta > 0 ? '+' : ''}{movement.delta}</p>
+                  <p className={`font-semibold tabular-nums ${movement.delta > 0 ? 'text-success' : 'text-destructive'}`}>{movement.delta > 0 ? '+' : ''}{movement.delta}</p>
                   <p className="text-xs text-muted-foreground">{movement.quantityBefore} → {movement.quantityAfter}</p>
                 </div>
               </div>
@@ -1943,7 +1860,7 @@ export default function InventoryNew() {
       <Dialog open={bulkEditDialogOpen} onOpenChange={open => { if (!bulkSaving) setBulkEditDialogOpen(open); }}>
         <DialogContent className="max-w-md">
           <DialogHeader>
-            <DialogTitle>Bulk Edit {selectedItems.length} Items</DialogTitle>
+            <DialogTitle>Edit {selectedItems.length} {selectedItems.length === 1 ? 'part' : 'parts'} at once</DialogTitle>
           </DialogHeader>
           <div className="space-y-4">
             <Alert>
@@ -1954,14 +1871,14 @@ export default function InventoryNew() {
             </Alert>
 
             <div>
-              <Label>Quantity Action</Label>
+              <Label htmlFor="bulk-action">Change counts by</Label>
               <Select 
                 value={bulkEditData.action} 
                 onValueChange={(value: 'add' | 'set' | 'subtract') => 
                   setBulkEditData({ ...bulkEditData, action: value })
                 }
               >
-                <SelectTrigger>
+                <SelectTrigger id="bulk-action">
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>
@@ -1973,8 +1890,8 @@ export default function InventoryNew() {
             </div>
 
             <div>
-              <Label>Quantity {bulkEditData.action === 'add' ? '(Add)' : bulkEditData.action === 'subtract' ? '(Subtract)' : '(Set To)'}</Label>
-              <Input
+              <Label htmlFor="stock-field-15">Quantity {bulkEditData.action === 'add' ? '(Add)' : bulkEditData.action === 'subtract' ? '(Subtract)' : '(Set To)'}</Label>
+              <Input id="stock-field-15"
                 type="number"
                 value={bulkEditData.quantity}
                 onChange={(e) => setBulkEditData({ ...bulkEditData, quantity: e.target.value })}
@@ -1983,17 +1900,38 @@ export default function InventoryNew() {
               />
             </div>
 
+            {bulkEditData.quantity !== '' && Number.isFinite(Number(bulkEditData.quantity)) && (
+              <div className="plate max-h-48 overflow-y-auto">
+                <p className="border-b border-border px-3 py-2 text-[13px] font-semibold text-muted-foreground">What will change</p>
+                <ul className="divide-y divide-border text-sm">
+                  {inventory.filter((item) => selectedItems.includes(item.id)).map((item) => {
+                    const q = Number(bulkEditData.quantity);
+                    const next = bulkEditData.action === 'add' ? item.quantity + q : bulkEditData.action === 'subtract' ? item.quantity - q : q;
+                    return (
+                      <li key={item.id} className="flex items-center justify-between gap-3 px-3 py-2">
+                        <span className="min-w-0 truncate">{item.item_name || item.sku}</span>
+                        <span className={`shrink-0 font-narrow font-semibold tabular-nums ${next < 0 ? 'text-destructive' : ''}`}>
+                          {item.quantity} → {next < 0 ? 'not enough' : next}
+                        </span>
+                      </li>
+                    );
+                  })}
+                </ul>
+              </div>
+            )}
+
             <div>
-              <Label>Supplier (Optional)</Label>
+              <Label htmlFor="bulk-supplier">Supplier (optional)</Label>
               <Select 
-                value={bulkEditData.supplier} 
-                onValueChange={(value) => setBulkEditData({ ...bulkEditData, supplier: value })}
+                value={bulkEditData.supplier || KEEP_SUPPLIER}
+                onValueChange={(value) => setBulkEditData({ ...bulkEditData, supplier: value === KEEP_SUPPLIER ? '' : value })}
               >
-                <SelectTrigger>
+                <SelectTrigger id="bulk-supplier">
                   <SelectValue placeholder="Select to update supplier" />
                 </SelectTrigger>
                 <SelectContent>
-                  <SelectItem value="">Don't change</SelectItem>
+                  {/* Radix Select throws on an empty-string item value, so "no change" uses a sentinel. */}
+                  <SelectItem value={KEEP_SUPPLIER}>Don't change</SelectItem>
                   {suppliers.map(supplier => (
                     <SelectItem key={supplier} value={supplier}>{supplier}</SelectItem>
                   ))}
@@ -2002,8 +1940,8 @@ export default function InventoryNew() {
             </div>
 
             <div>
-              <Label>Low Stock Threshold (Optional)</Label>
-              <Input
+              <Label htmlFor="stock-field-16">Low Stock Threshold (Optional)</Label>
+              <Input id="stock-field-16"
                 type="number"
                 value={bulkEditData.low_stock_threshold}
                 onChange={(e) => setBulkEditData({ ...bulkEditData, low_stock_threshold: e.target.value })}
@@ -2026,24 +1964,13 @@ export default function InventoryNew() {
                 className="flex-1"
                 disabled={bulkSaving || (!bulkEditData.quantity && !bulkEditData.supplier && !bulkEditData.low_stock_threshold)}
               >
-                Update {selectedItems.length} Items
+                Apply to {selectedItems.length} {selectedItems.length === 1 ? 'part' : 'parts'}
               </Button>
             </div>
           </div>
         </DialogContent>
       </Dialog>
-
-      {/* Mobile Floating Action Button for Quick Add */}
-      {!bulkEditMode && (
-        <Button
-          onClick={() => { resetForm(); setDialogOpen(true); }}
-          className="fixed bottom-20 right-4 z-40 h-14 w-14 rounded-full shadow-lg lg:hidden bg-primary hover:bg-primary/90 transition-all duration-200 active:scale-95 touch-target"
-          size="icon"
-          aria-label="Quick Add Item"
-        >
-          <Plus className="h-6 w-6" />
-        </Button>
-      )}
+      {confirmDialog}
     </PageShell>
   );
 }

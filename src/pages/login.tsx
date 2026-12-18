@@ -1,99 +1,95 @@
 import { useState } from 'react';
 import { useAuth } from '@/hooks/useAuth';
-import { useNavigate, useLocation } from 'react-router-dom';
+import { Navigate, useNavigate, useLocation } from 'react-router-dom';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
-import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
-import { Flame, ArrowLeft } from 'lucide-react';
-import { toast } from '@/hooks/use-toast';
-
-const OWNER_EMAIL = 'm.yassifi@gmail.com';
+import { Flame } from 'lucide-react';
 
 export default function Login() {
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [loading, setLoading] = useState(false);
-  const { signIn } = useAuth();
+  const [error, setError] = useState<string | null>(null);
+  const { signIn, user } = useAuth();
   const navigate = useNavigate();
   const location = useLocation();
 
   const handleSignIn = async (e: React.FormEvent) => {
     e.preventDefault();
-
     setLoading(true);
-    
-    const { error } = await signIn(email, password);
-
-    if (error) {
-      toast({
-        title: "Login failed",
-        description: error instanceof Error ? error.message : 'Unable to sign in',
-        variant: "destructive",
-      });
-    } else {
-      toast({
-        title: "Welcome back!",
-        description: "You've successfully logged in.",
-      });
-      const from = location.state?.from;
-      navigate(typeof from === 'string' && from.startsWith('/') && !from.startsWith('//') && from !== '/login' ? from : '/', { replace: true });
-    }
+    setError(null);
+    const { error: failure } = await signIn(email, password);
     setLoading(false);
+    if (failure) {
+      const message = failure instanceof Error ? failure.message : '';
+      setError(
+        /invalid credentials/i.test(message)
+          ? "That email and password don't match. Check both and try again."
+          : message || "Couldn't reach the server. Check your connection and try again."
+      );
+      return;
+    }
+    const from = location.state?.from;
+    navigate(typeof from === 'string' && from.startsWith('/') && !from.startsWith('//') && from !== '/login' ? from : '/', { replace: true });
   };
 
+  if (user?.loginDisabled) return <Navigate to="/" replace />;
+
   return (
-    <div className="min-h-screen flex items-center justify-center bg-gradient-to-br from-primary/10 via-background to-accent/10 p-4">
-      <Card className="w-full max-w-md">
-        <CardHeader className="text-center">
-          <Button
-            variant="ghost"
-            size="sm"
-            onClick={() => navigate('/')}
-            className="absolute left-4 top-4"
-          >
-            <ArrowLeft className="h-4 w-4 mr-2" />
-            Back
-          </Button>
-          <div className="flex items-center justify-center gap-2 mb-4">
-            <Flame className="h-8 w-8 text-primary fill-primary" />
-            <div>
-              <CardTitle className="text-2xl text-primary">Heat Wave Locksmith</CardTitle>
-              <CardDescription>Welcome back</CardDescription>
-            </div>
-          </div>
-        </CardHeader>
-        
-        <CardContent>
-          <form onSubmit={handleSignIn} className="space-y-4">
-            <div>
+    <div className="flex min-h-screen flex-col bg-background">
+      <header className="flex h-14 items-center gap-2 border-b border-border bg-shell px-4 text-shell-foreground">
+        <Flame className="h-5 w-5 text-[#F26B2A] fill-[#F26B2A]" aria-hidden />
+        <span className="font-narrow text-xl font-bold">Heat Wave Locksmith</span>
+      </header>
+      <main className="flex flex-1 items-start justify-center px-4 pt-12 sm:items-center sm:pt-0">
+        <div className="plate w-full max-w-sm p-6">
+          <h1 className="font-narrow text-2xl font-bold">Sign in</h1>
+          <p className="mt-1 text-sm text-muted-foreground">Your jobs, stock and customers.</p>
+
+          <form onSubmit={handleSignIn} className="mt-5 space-y-4" noValidate={false}>
+            <div className="space-y-1">
               <Label htmlFor="email">Email</Label>
               <Input
                 id="email"
                 type="email"
+                autoComplete="email"
+                inputMode="email"
                 value={email}
                 onChange={(e) => setEmail(e.target.value)}
                 required
-                placeholder={OWNER_EMAIL}
+                aria-invalid={!!error}
+                aria-describedby={error ? 'signin-error' : undefined}
               />
             </div>
-            <div>
+            <div className="space-y-1">
               <Label htmlFor="password">Password</Label>
               <Input
                 id="password"
                 type="password"
+                autoComplete="current-password"
                 value={password}
                 onChange={(e) => setPassword(e.target.value)}
                 required
-                placeholder="Enter your password"
+                aria-invalid={!!error}
+                aria-describedby={error ? 'signin-error' : undefined}
               />
             </div>
-            <Button type="submit" className="w-full" disabled={loading}>
-              {loading ? 'Signing In...' : 'Sign In'}
+            {error && (
+              <p id="signin-error" role="alert" className="border border-destructive/50 bg-destructive/5 px-3 py-2 text-sm text-destructive">
+                {error}
+              </p>
+            )}
+            <Button type="submit" className="h-12 w-full text-base" disabled={loading}>
+              {loading ? 'Signing in…' : 'Sign in'}
             </Button>
           </form>
-        </CardContent>
-      </Card>
+
+          <p className="mt-5 border-t border-border pt-4 text-sm text-muted-foreground">
+            Accounts are set up by the administrator. Forgot your password? Ask them to reset it.
+          </p>
+        </div>
+      </main>
     </div>
   );
 }

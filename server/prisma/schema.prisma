@@ -15,6 +15,7 @@ model User {
   email         String    @unique
   password      String
   authVersion   Int @default(0)
+  lastJobNumber Int @default(1000)
   businessName  String?
   phone         String?
   address       String?
@@ -27,6 +28,7 @@ model User {
   inventoryMovements InventoryMovement[]
   subscription  Subscription?
   mutations MutationReceipt[]
+  payments Payment[]
 }
 
 model Customer {
@@ -55,12 +57,16 @@ model Job {
   serviceType    String?
   vehicleDetails String?
   vehicleYear    String?
-  status         String   @default("pending")
+  status         String   @default("scheduled")
   price          Float    @default(0)
   materialCost   Float    @default(0)
   miles          Float    @default(0)
   jobDate        DateTime @default(now())
   notes          String?
+  jobNumber      Int?
+  appointmentTime String?
+  completedAt    DateTime?
+  paymentStatus  String   @default("unpaid")
   createdAt      DateTime @default(now())
   updatedAt      DateTime @updatedAt
 
@@ -68,6 +74,32 @@ model Job {
   customer  Customer?  @relation(fields: [customerId], references: [id], onDelete: SetNull)
   inventory JobInventory[]
   inventoryMovements InventoryMovement[]
+  payments Payment[]
+
+  @@unique([userId, jobNumber])
+  @@index([userId, status])
+  @@index([userId, paymentStatus])
+  @@index([userId, jobDate])
+}
+
+model Payment {
+  id          String   @id @default(uuid())
+  userId      String
+  jobId       String
+  amountCents Int
+  method      String
+  note        String?
+  reference   String?
+  voidedAt    DateTime?
+  voidReason  String?
+  paidAt      DateTime @default(now())
+  createdAt   DateTime @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+  job  Job  @relation(fields: [jobId], references: [id], onDelete: Cascade)
+
+  @@index([userId, paidAt])
+  @@index([jobId])
 }
 
 model InventoryItem {
@@ -90,6 +122,7 @@ model InventoryItem {
   supplier          String?
   imageUrl          String?
   lowStockThreshold Int      @default(5)
+  archivedAt        DateTime?
   createdAt         DateTime @default(now())
   updatedAt         DateTime @updatedAt
 
@@ -111,7 +144,7 @@ model InventoryMovement {
   createdAt       DateTime @default(now())
 
   user          User          @relation(fields: [userId], references: [id], onDelete: Cascade)
-  inventoryItem InventoryItem @relation(fields: [inventoryItemId], references: [id], onDelete: Cascade)
+  inventoryItem InventoryItem @relation(fields: [inventoryItemId], references: [id], onDelete: NoAction)
   job           Job?          @relation(fields: [jobId], references: [id], onDelete: SetNull)
 
   @@index([userId, createdAt])

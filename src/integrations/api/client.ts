@@ -143,15 +143,6 @@ class ApiClient {
   }
 
   // Auth
-  async signup(email: string, password: string, businessName?: string) {
-    const data = await this.request<{ user: any; token: string }>('/auth/signup', {
-      method: 'POST',
-      body: JSON.stringify({ email, password, businessName }),
-    });
-    this.setToken(data.token, data.user);
-    return data;
-  }
-
   async login(email: string, password: string) {
     const data = await this.request<{ user: any; token: string }>('/auth/login', {
       method: 'POST',
@@ -303,6 +294,27 @@ class ApiClient {
       method: 'PUT',
       body: JSON.stringify({ expectedVersion: this.jobVersions.get(id), ...data }),
     });
+  }
+
+  async redateBulkPayments() {
+    return this.request<{ count: number; totalCents: number }>('/api/payments/redate-bulk', { method: 'POST', body: JSON.stringify({}) });
+  }
+
+  async markAllPaid() {
+    this.jobVersions.clear();
+    return this.request<{ count: number; totalCents: number }>('/api/jobs/mark-all-paid', { method: 'POST', body: JSON.stringify({}) });
+  }
+
+  async addPayment(jobId: string, data: { amount: number; method: string; note?: string; reference?: string; paidAt?: string }) {
+    const job = await this.request<any>(`/api/jobs/${jobId}/payments`, { method: 'POST', body: JSON.stringify(data) });
+    this.jobVersions.set(jobId, job.version);
+    return job;
+  }
+
+  async removePayment(jobId: string, paymentId: string, reason?: string) {
+    const job = await this.request<any>(`/api/jobs/${jobId}/payments/${paymentId}`, { method: 'DELETE', body: JSON.stringify(reason ? { reason } : {}) });
+    this.jobVersions.set(jobId, job.version);
+    return job;
   }
 
   async deleteJob(id: string) {

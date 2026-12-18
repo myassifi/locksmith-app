@@ -6,6 +6,8 @@ type ToasterToast = {
   description?: React.ReactNode
   action?: React.ReactNode
   variant?: "default" | "destructive"
+  /** Milliseconds before the toast closes on its own (e.g. a longer Undo window). */
+  duration?: number
 }
 
 const TOAST_LIMIT = 1

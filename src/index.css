@@ -2,109 +2,133 @@
 @tailwind components;
 @tailwind utilities;
 
-/* Definition of the design system. All colors, gradients, fonts, etc should be defined here. 
-All colors MUST be HSL.
+/*
+  Heat Wave Locksmith: the parts-catalogue layout in the reference app's colours and system font.
+  Panels sit on a near-black (or light grey) ground, one blue accent marks actions, callouts
+  and selection, and stock state uses one fixed ramp everywhere (in stock / low / out).
+  All colours are HSL channel triples.
 */
+
 
 @layer base {
   :root {
-    /* Heat Wave Light: airy white surfaces + bold heat-orange brand color */
-    --background: 210 17% 98%;  /* #F8F9FA soft white */
-    --foreground: 221 39% 11%;  /* #111827 near black */
-
-    --card: 0 0% 100%;          /* #FFFFFF crisp cards */
-    --card-foreground: 221 39% 11%;
-
+    /* Light: the reference app's light palette */
+    --background: 220 18% 97%;         /* #f5f6f8 */
+    --foreground: 220 17% 14%;         /* #1d2129 */
+    --card: 0 0% 100%;                 /* #ffffff panel */
+    --card-foreground: 220 17% 14%;
     --popover: 0 0% 100%;
-    --popover-foreground: 221 39% 11%;
+    --popover-foreground: 220 17% 14%;
 
-    /* Primary (heat orange) */
-    --primary: 14 100% 57%;            /* #FF5722 */
+    /* Blue accent: primary actions, callouts, selection. White on it is 5.2:1. */
+    --primary: 221 83% 53%;            /* #2563eb */
     --primary-foreground: 0 0% 100%;
-    --primary-variant: 33 100% 50%;    /* #FF8C00 burnt amber */
+    --primary-variant: 221 83% 46%;
+    --primary-soft: 219 85% 95%;       /* #e6eefd selected rows and nav */
 
-    /* Secondary (light gray surface) */
-    --secondary: 220 14% 96%;          /* #F3F4F6 */
-    --secondary-foreground: 221 39% 11%;
+    /* App chrome (header and sidebar) sits on the panel colour. */
+    --shell: 0 0% 100%;
+    --shell-foreground: 220 17% 14%;
+    --shell-muted: 220 9% 46%;
 
-    /* Muted */
-    --muted: 220 14% 96%;
-    --muted-foreground: 220 9% 46%;    /* #6B7280 medium gray */
+    --secondary: 216 20% 95%;          /* #f0f2f5 panel-2 */
+    --secondary-foreground: 220 17% 14%;
+    --muted: 216 20% 95%;
+    --muted-foreground: 220 9% 46%;    /* #6b7280 */
 
-    /* Accent (neutral hover surface) */
-    --accent: 220 14% 96%;
-    --accent-foreground: 221 39% 11%;
-    --accent-hover: 220 14% 92%;
+    /* Accent is a hover surface. Never use it for text or marks. */
+    --accent: 216 20% 95%;
+    --accent-foreground: 220 17% 14%;
+    --accent-hover: 216 20% 91%;
 
-    /* Success / Revenue Green */
-    --success: 142 76% 36%;            /* #16A34A */
+    /* The stock ramp, used identically everywhere */
+    --success: 142 76% 36%;            /* in stock */
     --success-foreground: 0 0% 100%;
-
-    /* System */
-    --border: 220 13% 91%;     /* #E5E7EB */
-    --input: 220 13% 91%;
-    --ring: 14 100% 57%;
-    --destructive: 0 72% 51%;          /* #DC2626 */
+    --warning: 26 90% 37%;             /* low */
+    --warning-foreground: 0 0% 100%;
+    --destructive: 0 72% 51%;          /* #dc2626 out / destructive */
     --destructive-foreground: 0 0% 100%;
-    --radius: 0.625rem;
 
-    /* Sidebar (white, orange active) */
+    --border: 218 16% 90%;             /* #e2e5ea */
+    --input: 215 10% 55%;              /* control outline, 3:1 on white */
+    --ring: 221 83% 53%;
+    --radius: 0.25rem;
+
     --sidebar-background: 0 0% 100%;
-    --sidebar-foreground: 220 9% 46%;
-    --sidebar-primary: 14 100% 57%;
-    --sidebar-primary-foreground: 0 0% 100%;
-    --sidebar-accent: 16 100% 97%;             /* #FFF4F0 light orange */
-    --sidebar-accent-foreground: 14 100% 57%;  /* orange text on hover */
-    --sidebar-border: 0 0% 94%;                /* #F0F0F0 */
-    --sidebar-ring: 14 100% 57%;
+    --sidebar-foreground: 220 17% 14%;
+    --sidebar-primary: 219 85% 95%;
+    --sidebar-primary-foreground: 221 83% 45%;
+    --sidebar-accent: 216 20% 95%;
+    --sidebar-accent-foreground: 220 17% 14%;
+    --sidebar-border: 218 16% 90%;
+    --sidebar-ring: 221 83% 53%;
   }
 
   .dark {
-    /* Heat Wave Dark: deep-black surfaces, used when the theme toggle is set to dark */
-    --background: 0 0% 5%;
-    --foreground: 0 0% 96%;
+    /* Dark: the reference app's dark palette */
+    --background: 220 15% 8%;          /* #111317 */
+    --foreground: 216 11% 91%;         /* #e6e8eb */
+    --card: 220 15% 12%;               /* #1a1d23 panel */
+    --card-foreground: 216 11% 91%;
+    --popover: 218 14% 15%;            /* #22262d panel-2 */
+    --popover-foreground: 216 11% 91%;
 
-    --card: 0 0% 10%;
-    --card-foreground: 0 0% 96%;
+    /* #6b9bff with dark text on it (7:1). */
+    --primary: 221 100% 71%;
+    --primary-foreground: 220 15% 8%;
+    --primary-variant: 221 100% 77%;
+    --primary-soft: 222 39% 19%;       /* #1e2a45 */
 
-    --popover: 0 0% 10%;
-    --popover-foreground: 0 0% 96%;
+    --shell: 220 15% 12%;
+    --shell-foreground: 216 11% 91%;
+    --shell-muted: 215 9% 64%;
 
-    --primary: 14 100% 57%;
-    --primary-foreground: 0 0% 100%;
-    --primary-variant: 33 100% 50%;
+    --secondary: 218 14% 15%;
+    --secondary-foreground: 216 11% 91%;
+    --muted: 218 14% 15%;
+    --muted-foreground: 215 9% 64%;    /* #9aa1ab */
 
-    --secondary: 0 0% 16%;
-    --secondary-foreground: 0 0% 96%;
+    --accent: 218 14% 15%;
+    --accent-foreground: 216 11% 91%;
+    --accent-hover: 218 14% 19%;
 
-    --muted: 0 0% 16%;
-    --muted-foreground: 0 0% 63%;
+    --success: 142 69% 58%;            /* #4ade80 */
+    --success-foreground: 220 15% 8%;
+    --warning: 43 96% 56%;             /* #fbbf24 */
+    --warning-foreground: 220 15% 8%;
+    --destructive: 0 91% 71%;          /* #f87171 */
+    --destructive-foreground: 220 15% 8%;
 
-    --accent: 0 0% 16%;
-    --accent-foreground: 0 0% 96%;
-    --accent-hover: 0 0% 20%;
+    --border: 217 12% 21%;             /* #2f343c */
+    --input: 215 9% 45%;
+    --ring: 221 100% 71%;
 
-    --success: 142 71% 45%;
-    --success-foreground: 0 0% 100%;
+    --sidebar-background: 220 15% 12%;
+    --sidebar-foreground: 216 11% 91%;
+    --sidebar-primary: 222 39% 19%;
+    --sidebar-primary-foreground: 221 100% 71%;
+    --sidebar-accent: 218 14% 15%;
+    --sidebar-accent-foreground: 216 11% 91%;
+    --sidebar-border: 217 12% 21%;
+    --sidebar-ring: 221 100% 71%;
+  }
 
-    --border: 0 0% 16%;
-    --input: 0 0% 16%;
-    --ring: 14 100% 57%;
-    --destructive: 0 84% 60%;
-    --destructive-foreground: 0 0% 100%;
-
-    --sidebar-background: 0 0% 5%;
-    --sidebar-foreground: 0 0% 63%;
-    --sidebar-primary: 14 100% 57%;
-    --sidebar-primary-foreground: 0 0% 100%;
-    --sidebar-accent: 0 0% 12%;
-    --sidebar-accent-foreground: 0 0% 96%;
-    --sidebar-border: 0 0% 16%;
-    --sidebar-ring: 14 100% 57%;
+  html {
+    -webkit-text-size-adjust: 100%;
   }
 
   body {
-    @apply bg-background text-foreground overflow-x-hidden;
+    @apply bg-background text-foreground overflow-x-hidden font-sans antialiased;
+    font-feature-settings: "tnum" 0;
+  }
+
+  ::selection {
+    background: hsl(var(--primary) / 0.25);
+  }
+
+  :focus-visible {
+    outline: 2px solid hsl(var(--ring));
+    outline-offset: 2px;
   }
 
   /* Mobile optimizations */
@@ -113,14 +137,9 @@ All colors MUST be HSL.
   }
 
   .mobile-container {
-    @apply px-4 sm:px-6 lg:px-8;
+    @apply px-3 sm:px-6 lg:px-8;
   }
 
-  .mobile-card {
-    @apply rounded-lg border bg-card text-card-foreground shadow-sm;
-  }
-
-  /* Hide scrollbar for clean mobile horizontal scrolling */
   .no-scrollbar::-webkit-scrollbar {
     display: none;
   }
@@ -128,4 +147,68 @@ All colors MUST be HSL.
     -ms-overflow-style: none;
     scrollbar-width: none;
   }
+}
+
+@layer components {
+  /* A catalogue plate: white, one hairline rule, no shadow. */
+  .plate {
+    @apply bg-card text-card-foreground border border-border rounded-sm;
+  }
+
+  /* Numbered callout, the signature mark linking a job to the part it takes. */
+  .callout {
+    @apply inline-flex h-6 min-w-6 items-center justify-center rounded-full bg-primary px-1.5 font-narrow text-[13px] font-bold leading-none text-primary-foreground tabular-nums;
+  }
+
+  /* Stock pills: printed marks, outline at rest. Out of stock is struck through. */
+  .stock-pill {
+    @apply inline-flex items-center gap-1 border px-2 py-0.5 font-narrow text-[13px] font-semibold tabular-nums;
+  }
+  .stock-ok { @apply stock-pill border-success text-success; }
+  .stock-low { @apply stock-pill border-warning text-warning; }
+  .stock-out { @apply stock-pill border-destructive text-destructive line-through decoration-1; }
+
+  /* Small catalogue label above a value; sentence case, not tracked caps. */
+  .field-label {
+    @apply text-[13px] text-muted-foreground;
+  }
+}
+
+/*
+  Reduced motion: movement goes, meaning stays. Counts still change with a short fade,
+  callouts and the next-job plate fade in place, and dialogs fade without zoom or slide.
+*/
+@keyframes motion-fade-in { from { opacity: 0; } to { opacity: 1; } }
+@keyframes motion-fade-out { from { opacity: 1; } to { opacity: 0; } }
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-roll-in,
+  .animate-ink,
+  .animate-plate-in {
+    animation: motion-fade-in 150ms linear both !important;
+  }
+  .animate-roll-out {
+    animation: motion-fade-out 100ms linear both !important;
+  }
+  /* tailwindcss-animate enter/exit: keep the fade, drop the zoom and slide. */
+  .animate-in,
+  .animate-out {
+    --tw-enter-scale: 1 !important;
+    --tw-exit-scale: 1 !important;
+    --tw-enter-translate-x: 0 !important;
+    --tw-enter-translate-y: 0 !important;
+    --tw-exit-translate-x: 0 !important;
+    --tw-exit-translate-y: 0 !important;
+  }
+  .animate-spin {
+    animation-duration: 1.5s;
+  }
+}
+
+@media print {
+  /* Receipts print on their own: hide the app around them. */
+  body * { visibility: hidden; }
+  .print-area, .print-area * { visibility: visible; }
+  .print-area { position: absolute; inset: 0; padding: 24px; }
+  .no-print { display: none !important; }
 }
