@@ -1,1294 +1,318 @@
-import { useState } from 'react';
-import { useNavigate } from 'react-router-dom';
-import { Briefcase, DollarSign, Plus, Clock, CheckCircle, TrendingUp, Calendar, AlertCircle, RefreshCw, FileText, Users, Package, Download, ArrowUp, ArrowDown, Minus } from 'lucide-react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
+import { Link } from 'react-router-dom';
+import { format } from 'date-fns';
+import { Download } from 'lucide-react';
 import { Button } from '@/components/ui/button';
-import { Input } from '@/components/ui/input';
-import { Card, CardContent, CardHeader, CardTitle, CardDescription } from '@/components/ui/card';
-import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
-import { api } from '@/integrations/api/client';
-import { useAuth } from '@/hooks/useAuth';
-import { formatCurrency, formatNumber, toJobDay } from '@/lib/format';
-import { PageShell } from '@/components/mobile/PageShell';
-import { MoneyPanel } from '@/components/reports/MoneyPanel';
-import { toCsv } from '@/lib/csv';
 import { Skeleton } from '@/components/ui/skeleton';
-import { format, subDays, isThisMonth, isToday, startOfWeek, endOfWeek, startOfMonth, endOfMonth, subMonths, isWithinInterval, parseISO, isValid, startOfDay, endOfDay, addDays, differenceInCalendarDays, eachDayOfInterval } from 'date-fns';
-import { useQuery, useQueryClient } from '@tanstack/react-query';
+import { PageShell } from '@/components/mobile/PageShell';
+import { PeriodPicker } from '@/components/reports/PeriodPicker';
+import { MonthlyChart } from '@/components/reports/MonthlyChart';
+import { api } from '@/integrations/api/client';
 import { toast } from '@/hooks/use-toast';
-import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { useJobsSocket } from '@/hooks/useSocket';
-import { BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer } from 'recharts';
-import type { DateRange as DayPickerDateRange } from 'react-day-picker';
-import { Calendar as CalendarComponent } from '@/components/ui/calendar';
-import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover';
+import { formatCurrency } from '@/lib/format';
+import { toCsv } from '@/lib/csv';
+import { formatJobType, jobRef, mapApiJob, vehicleLine, type Job } from '@/lib/jobs';
+import {
+  autoGrain,
+  bucketize,
+  byService,
+  chartWindow,
+  earliestDate,
+  monthlySeries,
+  owedNow,
+  resolvePeriod,
+  summarize,
+  type ChartRange,
+  type Grain,
+  type Preset,
+} from '@/lib/reports';
 import { cn } from '@/lib/utils';
 
-interface Job {
-  id: string;
-  customer_name: string;
-  service_type: string;
-  status: 'scheduled' | 'in_progress' | 'completed' | 'cancelled';
-  price: number;
-  created_at: string;
-  updated_at?: string;
-  job_date?: string; // optional scheduled date
+const grains: [Grain, string][] = [['day', 'Daily'], ['week', 'Weekly'], ['month', 'Monthly']];
+
+function Stat({ title, value, detail, tone }: { title: string; value: string; detail?: string; tone?: string }) {
+  return (
+    <div className="plate px-3 py-2">
+      <p className="text-[13px] text-muted-foreground">{title}</p>
+      <p className={cn('text-xl font-bold tabular-nums', tone)}>{value}</p>
+      {detail && <p className="truncate text-[13px] text-muted-foreground">{detail}</p>}
+    </div>
+  );
 }
-
-interface DashboardData {
-  // Income metrics
-  income: {
-    today: number;
-    thisWeek: number;
-    thisMonth: number;
-    lastMonth: number;
-    total: number;
-    averageJobValue: number; // Average value per paid job
-    monthlyGrowth: number; // Percentage change from last month
-  };
-
-  selection: {
-    label: string;
-    start: string | null;
-    end: string | null;
-    income: number;
-    previousIncome: number;
-    changePct: number;
-    completedJobs: number;
-    averageJobValue: number;
-    materialCost: number;
-    profit: number;
-    profitMargin: number;
-  };
-  
-  // Job metrics
-  jobs: {
-    total: number;
-    pending: number;
-    inProgress: number;
-    completed: number;
-    completionRate: number;
-    recent: Job[];
-  };
-  
-  // Simple chart data
-  weeklyIncome: Array<{ date: string; amount: number }>;
-  jobStatus: Array<{ status: string; count: number }>;
-  
-  // New analytics
-  monthlyIncomeSeries: Array<{ month: string; amount: number }>;
-  serviceDistribution: Array<{ type: string; count: number }>;
-  
-  // Financial analytics
-  financial: {
-    inventoryInvestment: number; // Total money invested in inventory
-    monthlyAnalysis: Array<{
-      month: string;
-      materialCost: number;
-      revenue: number;
-      profit: number;
-      profitMargin: number;
-      jobCount: number;
-    }>;
-  };
-  
-  // Reminders widget data
-  reminders: {
-    upcomingJobs: Job[];
-    lowStock: Array<{ id: string; key_type: string; sku: string; quantity: number; low_stock_threshold: number }>;
-  };
-}
-
-type DateRange = 'today' | 'week' | 'month' | 'lastMonth' | 'all' | 'custom';
-
-// Job type mappings (same as in Jobs.tsx)
-const jobTypes = [
-  { value: 'spare_key', label: 'Spare Key' },
-  { value: 'all_keys_lost', label: 'All Keys Lost' },
-  { value: 'car_unlock', label: 'Car Unlock' },
-  { value: 'smart_key_programming', label: 'Smart Key Programming' },
-  { value: 'house_rekey', label: 'House Rekey' },
-  { value: 'lock_repair', label: 'Lock Repair' },
-  { value: 'lock_installation', label: 'Lock Installation' },
-  { value: 'other', label: 'Other' }
-];
-
-const formatJobType = (type: string) => {
-  return jobTypes.find(jt => jt.value === type)?.label || type;
-};
-
-const getDateRangeFilter = (range: DateRange) => {
-  const now = new Date();
-  
-  switch (range) {
-    case 'today':
-      return {
-        start: new Date(now.setHours(0, 0, 0, 0)),
-        end: new Date(now.setHours(23, 59, 59, 999)),
-      };
-    case 'week':
-      return {
-        start: startOfWeek(now, { weekStartsOn: 0 }),
-        end: endOfWeek(now, { weekStartsOn: 0 }),
-      };
-    case 'month':
-      return {
-        start: startOfMonth(now),
-        end: endOfMonth(now),
-      };
-    case 'lastMonth':
-      const lastMonth = subMonths(now, 1);
-      return {
-        start: startOfMonth(lastMonth),
-        end: endOfMonth(lastMonth),
-      };
-    case 'all':
-    default:
-      return null;
-  }
-};
-
-const fetchDashboardData = async (
-  dateRange: DateRange = 'all',
-  customRange?: DayPickerDateRange
-): Promise<DashboardData> => {
-    try {
-      // Fetch all jobs with customer data from local backend
-      const allJobsRaw = await api.getJobs();
-      const allJobs = (allJobsRaw || []).map((job: any) => ({
-        id: job.id,
-        status: job.status as 'scheduled' | 'in_progress' | 'completed' | 'cancelled',
-        price: Number(job.price) || 0,
-        created_at: job.createdAt,
-        updated_at: job.updatedAt || job.createdAt,
-        job_date: job.jobDate || job.createdAt,
-        completed_at: job.completedAt as string | null,
-        job_type: job.jobType || 'other',
-        material_cost: Number(job.materialCost) || 0,
-        customer_name: job.customer?.name || 'Unknown Customer',
-        customer_phone: job.customer?.phone || null,
-        customer_email: job.customer?.email || null,
-      }));
-
-      // Fetch inventory for financial analytics and low-stock alerts
-      const inventoryRaw = await api.getInventory();
-      const inventoryData = (inventoryRaw || []).map((item: any) => ({
-        quantity: Number(item.quantity) || 0,
-        cost: Number(item.cost) || 0,
-        id: item.id,
-        key_type: item.keyType || '',
-        sku: item.sku || '',
-        low_stock_threshold: Number(item.lowStockThreshold ?? 5),
-      }));
-
-      // Calculate job metrics
-      const now = new Date();
-      const lastMonth = new Date();
-      lastMonth.setMonth(now.getMonth() - 1);
-
-      const getJobDate = (job: { job_date?: string; created_at: string }) => {
-        if (job.job_date) {
-          const day = toJobDay(job.job_date);
-          if (isValid(day)) return day;
-        }
-        const parsed = parseISO(job.created_at);
-        return isValid(parsed) ? parsed : new Date(job.created_at);
-      };
-
-      // Revenue belongs to the day a job was completed, not to when it was last edited.
-      const completionDate = (job: { completed_at?: string | null; job_date?: string; created_at: string }) => {
-        if (job.completed_at) return new Date(job.completed_at);
-        return getJobDate(job);
-      };
-      const getIncomeDate = completionDate;
-      const getBasisDate = completionDate;
-
-      const resolveSelectionInterval = () => {
-        if (dateRange === 'custom') {
-          const from = customRange?.from;
-          const to = customRange?.to ?? customRange?.from;
-          if (!from) {
-            return {
-              label: 'Custom',
-              start: null as Date | null,
-              end: null as Date | null,
-            };
-          }
-
-          const start = startOfDay(from);
-          const end = endOfDay(to || from);
-
-          const label = to && differenceInCalendarDays(to, from) !== 0
-            ? `${format(from, 'MMM d, yyyy')} – ${format(to, 'MMM d, yyyy')}`
-            : format(from, 'MMM d, yyyy');
-
-          return { label, start, end };
-        }
-
-        const preset = getDateRangeFilter(dateRange);
-        if (!preset) {
-          return { label: 'All Time', start: null as Date | null, end: null as Date | null };
-        }
-
-        const label = {
-          today: 'Today',
-          week: 'This Week',
-          month: 'This Month',
-          lastMonth: 'Last Month',
-        }[dateRange] || 'All Time';
-
-        return { label, start: preset.start, end: preset.end };
-      };
-      
-      const pendingJobs = allJobs.filter(job => job.status === 'scheduled').length || 0;
-      const inProgressJobs = allJobs.filter(job => job.status === 'in_progress').length || 0;
-      const completedJobs = allJobs.filter(job => job.status === 'completed').length || 0;
-      const totalJobs = allJobs.length || 0;
-      
-      // Completion rate
-      const completionRate = totalJobs > 0 ? Math.round((completedJobs / totalJobs) * 100) : 0;
-
-      // Calculate income metrics
-      // Count income from completed jobs (customer pays on completion)
-      const today = allJobs
-        .filter(job => job.status === 'completed' && isToday(getBasisDate(job)))
-        .reduce((sum, job) => {
-          const amount = Number(job.price) || 0;
-          return sum + amount;
-        }, 0) || 0;
-
-      const thisWeekIncome = allJobs
-        .filter(job => job.status === 'completed')
-        .filter(job => {
-          const jobDate = getBasisDate(job);
-          return isWithinInterval(jobDate, { start: startOfWeek(now), end: endOfWeek(now) });
-        })
-        .reduce((sum, job) => {
-          const amount = Number(job.price) || 0;
-          return sum + amount;
-        }, 0) || 0;
-
-      const thisMonthIncome = allJobs
-        .filter(job => job.status === 'completed' && isThisMonth(getBasisDate(job)))
-        .reduce((sum, job) => {
-          const amount = Number(job.price) || 0;
-          return sum + amount;
-        }, 0) || 0;
-
-      const lastMonthIncome = allJobs
-        .filter(job => {
-          const jobDate = getBasisDate(job);
-          return job.status === 'completed' && 
-                 jobDate.getMonth() === lastMonth.getMonth() && 
-                 jobDate.getFullYear() === lastMonth.getFullYear();
-        })
-        .reduce((sum, job) => {
-          const amount = Number(job.price) || 0;
-          return sum + amount;
-        }, 0) || 0;
-
-      const totalIncome = allJobs
-        .filter(job => job.status === 'completed')
-        .reduce((sum, job) => {
-          const amount = Number(job.price) || 0;
-          return sum + amount;
-        }, 0) || 0;
-      
-      // Calculate average job value (from completed jobs)
-      const averageJobValue = completedJobs > 0 ? totalIncome / completedJobs : 0;
-      
-      // Calculate monthly growth percentage
-      const monthlyGrowth = lastMonthIncome > 0 
-        ? Math.round(((thisMonthIncome - lastMonthIncome) / lastMonthIncome) * 100)
-        : thisMonthIncome > 0 ? 100 : 0;
-
-      const selectionInterval = resolveSelectionInterval();
-      const selectionStart = selectionInterval.start;
-      const selectionEnd = selectionInterval.end;
-
-      const selectionJobs = allJobs
-        .filter(j => j.status === 'completed')
-        .filter(j => {
-          if (!selectionStart || !selectionEnd) return true;
-          const dt = getBasisDate(j);
-          return dt >= selectionStart && dt <= selectionEnd;
-        });
-
-      const selectionIncome = selectionJobs.reduce((sum: number, j: any) => sum + (Number(j.price) || 0), 0);
-      const selectionMaterialCost = selectionJobs.reduce((sum: number, j: any) => sum + (Number(j.material_cost) || 0), 0);
-      const selectionProfit = selectionIncome - selectionMaterialCost;
-      const selectionProfitMargin = selectionIncome > 0 ? (selectionProfit / selectionIncome) * 100 : 0;
-      const selectionCompletedJobs = selectionJobs.length;
-      const selectionAverageJobValue = selectionCompletedJobs > 0 ? selectionIncome / selectionCompletedJobs : 0;
-
-      let previousIncome = 0;
-      let changePct = 0;
-      if (selectionStart && selectionEnd) {
-        const days = differenceInCalendarDays(selectionEnd, selectionStart) + 1;
-        const prevStart = addDays(selectionStart, -days);
-        const prevEnd = addDays(selectionEnd, -days);
-
-        previousIncome = allJobs
-          .filter(j => j.status === 'completed')
-          .filter(j => {
-            const dt = getBasisDate(j);
-            return dt >= prevStart && dt <= prevEnd;
-          })
-          .reduce((sum: number, j: any) => sum + (Number(j.price) || 0), 0);
-
-        changePct = previousIncome > 0
-          ? Math.round(((selectionIncome - previousIncome) / previousIncome) * 100)
-          : selectionIncome > 0 ? 100 : 0;
-      }
-
-      // Income trend series
-      const weeklyIncome = (() => {
-        if (selectionStart && selectionEnd) {
-          const days = differenceInCalendarDays(selectionEnd, selectionStart) + 1;
-          if (days >= 1 && days <= 31) {
-            return eachDayOfInterval({ start: selectionStart, end: selectionEnd }).map((d) => {
-              const dayJobs = allJobs
-                .filter(j => j.status === 'completed')
-                .filter(j => {
-                  const dt = getBasisDate(j);
-                  return dt.toDateString() === d.toDateString();
-                });
-
-              const label = days <= 7 ? format(d, 'EEE') : format(d, 'MMM d');
-
-              return {
-                date: label,
-                amount: dayJobs.reduce((sum, j) => sum + (Number(j.price) || 0), 0),
-              };
-            });
-          }
-        }
-
-        return Array.from({ length: 7 }, (_, i) => {
-          const date = subDays(now, 6 - i);
-          const dayJobs = allJobs.filter(job => {
-            const jobDate = getBasisDate(job);
-            return job.status === 'completed' && jobDate.toDateString() === date.toDateString();
-          }) || [];
-
-          return {
-            date: format(date, 'EEE'),
-            amount: dayJobs.reduce((sum, job) => {
-              const amount = Number(job.price) || 0;
-              return sum + amount;
-            }, 0)
-          };
-        });
-      })();
-
-      // Job status distribution - only include statuses with jobs
-      const jobStatus = [
-        { status: 'Completed', count: completedJobs },
-        { status: 'In Progress', count: inProgressJobs },
-        { status: 'Pending', count: pendingJobs },
-      ].filter(item => item.count > 0);
-
-      // Monthly income series for last 6 months
-      const monthsBack = 6;
-      const monthlyIncomeSeries = Array.from({ length: monthsBack }, (_, idx) => {
-        const monthDate = subMonths(new Date(), monthsBack - 1 - idx);
-        const start = startOfMonth(monthDate);
-        const end = endOfMonth(monthDate);
-        const amt = allJobs
-          .filter(j => j.status === 'completed')
-          .filter(j => {
-            const dt = getBasisDate(j);
-            return dt >= start && dt <= end;
-          })
-          .reduce((sum, j) => sum + (Number(j.price) || 0), 0);
-        return { month: format(start, 'MMM'), amount: amt };
-      });
-
-      // Service distribution by job_type
-      const serviceMap = new Map<string, number>();
-      allJobs.forEach((j: any) => {
-        const type = j.job_type || 'other';
-        const displayType = formatJobType(type);
-        serviceMap.set(displayType, (serviceMap.get(displayType) || 0) + 1);
-      });
-      const serviceDistribution = Array.from(serviceMap.entries())
-        .map(([type, count]) => ({ type, count }))
-        .sort((a, b) => b.count - a.count);
-      
-      console.log('Service distribution:', serviceDistribution);
-
-      // Reminders: upcoming jobs (next 7 days) and low stock inventory
-      const nowDt = new Date();
-      const sevenDaysOut = new Date();
-      sevenDaysOut.setDate(nowDt.getDate() + 7);
-
-      const upcomingJobs: Job[] = allJobs
-        .filter(j => (j.status !== 'completed'))
-        .filter(j => {
-          const when = getJobDate(j);
-          return when >= new Date(nowDt.setHours(0,0,0,0)) && when <= sevenDaysOut;
-        })
-        .sort((a, b) => new Date(a.job_date || a.created_at).getTime() - new Date(b.job_date || b.created_at).getTime())
-        .slice(0, 5)
-        .map(j => ({
-          id: j.id,
-          customer_name: j.customer_name,
-          service_type: formatJobType(j.job_type || 'other'),
-          status: j.status,
-          price: j.price,
-          created_at: j.created_at,
-          job_date: j.job_date,
-        }));
-
-      // Calculate Financial Analytics
-      // 1. Total Inventory Investment
-      const inventoryInvestment = inventoryData.reduce((sum: number, item: any) => {
-        return sum + (item.quantity * item.cost);
-      }, 0);
-
-      // 2. Monthly Profit Analysis (last 6 months)
-      const monthlyAnalysis = [];
-      for (let i = 5; i >= 0; i--) {
-        const monthStart = startOfMonth(subMonths(new Date(), i));
-        const monthEnd = endOfMonth(monthStart);
-        
-        const monthJobs = allJobs.filter((j: any) => {
-          const jobDate = getBasisDate(j);
-          return j.status === 'completed' && jobDate >= monthStart && jobDate <= monthEnd;
-        });
-
-        const materialCost = monthJobs.reduce((sum: number, j: any) => sum + (Number(j.material_cost) || 0), 0);
-        const revenue = monthJobs.reduce((sum: number, j: any) => sum + (Number(j.price) || 0), 0);
-        const profit = revenue - materialCost;
-        const profitMargin = revenue > 0 ? (profit / revenue) * 100 : 0;
-
-        monthlyAnalysis.push({
-          month: format(monthStart, 'MMM yyyy'),
-          materialCost,
-          revenue,
-          profit,
-          profitMargin,
-          jobCount: monthJobs.length
-        });
-      }
-
-      // Fetch minimal inventory for low-stock alerts
-      const lowStock = inventoryData
-        .filter((i: any) =>
-          typeof i.low_stock_threshold === 'number' &&
-          typeof i.quantity === 'number' &&
-          i.quantity <= i.low_stock_threshold
-        );
-
-      // Set dashboard data
-      const dashboardData: DashboardData = {
-        income: {
-          today,
-          thisWeek: thisWeekIncome,
-          thisMonth: thisMonthIncome,
-          lastMonth: lastMonthIncome,
-          total: totalIncome,
-          averageJobValue,
-          monthlyGrowth,
-        },
-        selection: {
-          label: selectionInterval.label,
-          start: selectionStart ? format(selectionStart, 'yyyy-MM-dd') : null,
-          end: selectionEnd ? format(selectionEnd, 'yyyy-MM-dd') : null,
-          income: selectionIncome,
-          previousIncome,
-          changePct,
-          completedJobs: selectionCompletedJobs,
-          averageJobValue: selectionAverageJobValue,
-          materialCost: selectionMaterialCost,
-          profit: selectionProfit,
-          profitMargin: selectionProfitMargin,
-        },
-        jobs: {
-          total: totalJobs,
-          pending: pendingJobs,
-          inProgress: inProgressJobs,
-          completed: completedJobs,
-          completionRate,
-          recent: allJobs.slice(0, 5).map((job: any) => {
-            const customerName = job.customer_name || 'Unknown Customer';
-            const serviceType = formatJobType(job.job_type || 'other');
-
-            return {
-              id: job.id,
-              customer_name: customerName,
-              service_type: serviceType,
-              status: (job.status || 'scheduled') as 'scheduled' | 'in_progress' | 'completed' | 'cancelled',
-              price: job.price || 0,
-              created_at: job.created_at,
-            };
-          }),
-        },
-        weeklyIncome,
-        jobStatus,
-        monthlyIncomeSeries,
-        serviceDistribution,
-        financial: {
-          inventoryInvestment,
-          monthlyAnalysis,
-        },
-        reminders: {
-          upcomingJobs,
-          lowStock,
-        },
-      };
-
-      return dashboardData;
-    } catch (error) {
-      console.error('Dashboard load error:', error);
-      throw error;
-    }
-  };
 
 export default function Reports() {
-  const { user } = useAuth();
-  const navigate = useNavigate();
-  const queryClient = useQueryClient();
-  const [dateRange, setDateRange] = useState<DateRange>('month');
-  const [customRange, setCustomRange] = useState<DayPickerDateRange | undefined>(undefined);
-  const [lastUpdatedAt, setLastUpdatedAt] = useState<Date | null>(null);
-  const [lastRefreshAttemptAt, setLastRefreshAttemptAt] = useState<Date | null>(null);
+  const [jobs, setJobs] = useState<Job[] | null>(null);
+  const [stockValue, setStockValue] = useState<number | null>(null);
+  const [failed, setFailed] = useState(false);
+  const [preset, setPreset] = useState<Preset>('month');
+  const todayText = format(new Date(), 'yyyy-MM-dd');
+  const [custom, setCustom] = useState({ from: format(new Date(new Date().getFullYear(), new Date().getMonth(), 1), 'yyyy-MM-dd'), to: todayText });
+  const [grain, setGrain] = useState<'auto' | Grain>('auto');
+  const [chartRange, setChartRange] = useState<ChartRange>('last_12');
 
-  // Helper to navigate to Jobs with filters
-  const navigateToJobs = (params: { status?: string; when?: string; from?: string; to?: string }) => {
-    const search = new URLSearchParams({
-      ...(params.status ? { status: params.status } : {}),
-      ...(params.when ? { when: params.when } : {}),
-      ...(params.from ? { from: params.from } : {}),
-      ...(params.to ? { to: params.to } : {}),
-    }).toString();
-    navigate(`/jobs${search ? `?${search}` : ''}`);
-  };
-  
-  // Use React Query for data fetching
-  const {
-    data: dashboardData,
-    isLoading,
-    isFetching,
-    dataUpdatedAt,
-    isError,
-    error,
-    refetch
-  } = useQuery<DashboardData>({
-    queryKey: [
-      'dashboard-data',
-      dateRange,
-      customRange?.from ? format(customRange.from, 'yyyy-MM-dd') : null,
-      customRange?.to ? format(customRange.to, 'yyyy-MM-dd') : null,
-    ],
-    queryFn: () => fetchDashboardData(dateRange, customRange),
-    staleTime: 2 * 60 * 1000, // 2 minutes
-    refetchOnMount: 'always',
-    retry: 2,
-  });
-  
-  // Real-time updates for jobs via Socket.IO
-  useJobsSocket(() => {
-    queryClient.invalidateQueries({ queryKey: ['dashboard-data'] });
-    void refetch();
-  });
-  
-  // Default data structure
-  const defaultData: DashboardData = {
-    income: { today: 0, thisWeek: 0, thisMonth: 0, lastMonth: 0, total: 0, averageJobValue: 0, monthlyGrowth: 0 },
-    selection: {
-      label: 'All Time',
-      start: null,
-      end: null,
-      income: 0,
-      previousIncome: 0,
-      changePct: 0,
-      completedJobs: 0,
-      averageJobValue: 0,
-      materialCost: 0,
-      profit: 0,
-      profitMargin: 0,
-    },
-    jobs: { total: 0, pending: 0, inProgress: 0, completed: 0, completionRate: 0, recent: [] },
-    weeklyIncome: [],
-    jobStatus: [],
-    monthlyIncomeSeries: [],
-    serviceDistribution: [],
-    financial: {
-      inventoryInvestment: 0,
-      monthlyAnalysis: [],
-    },
-    reminders: {
-      upcomingJobs: [],
-      lowStock: [],
-    },
-  };
-  
-  const data = dashboardData || defaultData;
-  
-  
-  // Export dashboard data as CSV
-  const exportToCSV = () => {
+  const load = useCallback(async () => {
     try {
-      const dateRangeLabel = {
-        today: 'Today',
-        week: 'This Week',
-        month: 'This Month',
-        lastMonth: 'Last Month',
-        all: 'All Time',
-        custom: data.selection.label,
-      }[dateRange];
-      
-      // Prepare CSV content
-      const csvContent = toCsv([
-        ['Heat Wave Locksmith - Report'],
-        [`Date Range: ${dateRangeLabel}`],
-        [`Generated: ${format(new Date(), 'MMM d, yyyy h:mm a')}`],
-        [],
-        ['INCOME SUMMARY'],
-        ['Metric', 'Amount'],
-        ['Today\'s Income', `$${data.income.today.toFixed(2)}`],
-        ['Weekly Income', `$${data.income.thisWeek.toFixed(2)}`],
-        ['Monthly Income', `$${data.income.thisMonth.toFixed(2)}`],
-        ['Last Month Income', `$${data.income.lastMonth.toFixed(2)}`],
-        ['Total Income', `$${data.income.total.toFixed(2)}`],
-        [],
-        ['JOB STATISTICS'],
-        ['Metric', 'Count'],
-        ['Total Jobs', data.jobs.total],
-        ['Scheduled Jobs', data.jobs.pending],
-        ['In Progress Jobs', data.jobs.inProgress],
-        ['Completed Jobs', data.jobs.completed],
-        ['Completion Rate', `${data.jobs.completionRate}%`],
-        [],
-        ['WEEKLY INCOME'],
-        ['Day', 'Amount'],
-        ...data.weeklyIncome.map(day => [day.date, `$${day.amount.toFixed(2)}`]),
-        [],
-        ['RECENT JOBS'],
-        ['Customer', 'Service', 'Status', 'Amount', 'Date'],
-        ...data.jobs.recent.map(job => [
-          job.customer_name,
-          job.service_type,
-          job.status,
-          `$${job.price.toFixed(2)}`,
-          format(new Date(job.created_at), 'MMM d, yyyy')
-        ])
-      ]);
-      
-      // Create and download file
-      const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
-      const link = document.createElement('a');
-      const url = URL.createObjectURL(blob);
-      link.setAttribute('href', url);
-      link.setAttribute('download', `heatwave-report-${format(new Date(), 'yyyy-MM-dd')}.csv`);
-      link.style.visibility = 'hidden';
-      document.body.appendChild(link);
-      link.click();
-      document.body.removeChild(link);
-      
-      toast({ title: 'Report downloaded', description: 'The CSV is in your downloads.' });
+      const [jobData, stock] = await Promise.all([api.getJobs(), api.getInventory().catch(() => null)]);
+      setJobs((jobData || []).map(mapApiJob));
+      setStockValue(stock ? (stock as { quantity: number; cost?: number }[]).reduce((sum, i) => sum + Math.round((i.quantity || 0) * (i.cost || 0) * 100), 0) / 100 : null);
+      setFailed(false);
     } catch (error) {
-      console.error('Export error:', error);
+      console.error('Reports load failed:', error);
+      setFailed(true);
+    }
+  }, []);
+
+  useEffect(() => {
+    void load();
+    const refresh = () => void load();
+    window.addEventListener('app:refresh', refresh);
+    return () => window.removeEventListener('app:refresh', refresh);
+  }, [load]);
+  useJobsSocket(() => void load());
+
+  const period = useMemo(
+    () => resolvePeriod(preset, custom, new Date(), jobs ? earliestDate(jobs) : null),
+    [preset, custom, jobs]
+  );
+
+  const customError =
+    preset === 'custom' && !period
+      ? !custom.from || !custom.to
+        ? 'Choose both a From and a To date.'
+        : custom.from > custom.to
+          ? 'The From date has to be on or before the To date.'
+          : 'One of those dates is not a real date.'
+      : undefined;
+
+  const data = useMemo(() => {
+    if (!jobs || !period) return null;
+    const effective = grain === 'auto' ? autoGrain(period) : grain;
+    const all = bucketize(jobs, period, effective);
+    const rows = all.filter((r) => r.jobs || r.earned || r.collected || r.parts);
+    return {
+      effective,
+      totals: summarize(jobs, period),
+      rows,
+      hidden: all.length - rows.length,
+      services: byService(jobs, period),
+      owing: owedNow(jobs),
+    };
+  }, [jobs, period, grain]);
+
+  const chart = useMemo(() => {
+    if (!jobs) return [];
+    const w = chartWindow(chartRange, new Date());
+    return monthlySeries(jobs, w.first, w.count);
+  }, [jobs, chartRange]);
+
+  const owedTotal = data ? data.owing.reduce((sum, e) => sum + Math.round(e.owed * 100), 0) / 100 : 0;
+  const unit = data?.effective === 'day' ? 'days' : data?.effective === 'week' ? 'weeks' : 'months';
+
+  const exportCsv = () => {
+    if (!data || !period) return;
+    try {
+      const t = data.totals;
+      const csv = toCsv([
+        ['Heat Wave Locksmith report'],
+        ['Period', period.label],
+        ['Generated', format(new Date(), 'MMM d, yyyy h:mm a')],
+        [],
+        ['SUMMARY'],
+        ['Jobs completed', t.jobs],
+        ['Earned (price of jobs completed)', t.earned.toFixed(2)],
+        ['Collected (payments received)', t.collected.toFixed(2)],
+        ['Parts cost', t.parts.toFixed(2)],
+        ['Gross profit (earned minus parts)', t.profit.toFixed(2)],
+        ['Owed right now (all completed jobs)', owedTotal.toFixed(2)],
+        [],
+        [`BY ${data.effective.toUpperCase()}`],
+        ['Period', 'Jobs', 'Earned', 'Collected', 'Parts cost', 'Profit'],
+        ...data.rows.map((r) => [r.label, r.jobs, r.earned.toFixed(2), r.collected.toFixed(2), r.parts.toFixed(2), r.profit.toFixed(2)]),
+        [],
+        ['BY SERVICE'],
+        ['Service', 'Jobs', 'Earned', 'Parts cost', 'Profit'],
+        ...data.services.map((s) => [formatJobType(s.type), s.jobs, s.earned.toFixed(2), s.parts.toFixed(2), s.profit.toFixed(2)]),
+        [],
+        ['OWED RIGHT NOW'],
+        ['Job', 'Customer', 'Vehicle', 'Owed'],
+        ...data.owing.map(({ job, owed }) => [jobRef(job as Job), (job as Job).customers?.name ?? '', vehicleLine(job as Job), owed.toFixed(2)]),
+      ]);
+      const url = URL.createObjectURL(new Blob([csv], { type: 'text/csv;charset=utf-8;' }));
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `heatwave-report-${todayText}.csv`;
+      a.click();
+      URL.revokeObjectURL(url);
+      toast({ title: 'Report downloaded', description: period.label });
+    } catch {
       toast({ title: "Couldn't export the report", description: 'Try again.', variant: 'destructive' });
     }
   };
 
-  const handleRefresh = async () => {
-    setLastRefreshAttemptAt(new Date());
-    try {
-      await queryClient.invalidateQueries({ queryKey: ['dashboard-data'] });
-      await refetch({ throwOnError: true });
-
-      setLastUpdatedAt(new Date());
-
-
-    } catch (error) {
-      console.error('Dashboard refresh error:', error);
-      toast({ title: "Couldn't refresh the report", description: 'Check your connection and try again.', variant: 'destructive' });
-    }
-  };
-
-  if (isLoading) {
-    return (
-      <div className="p-6 space-y-4">
-        <div className="grid gap-4 md:grid-cols-2 lg:grid-cols-4">
-          {[1, 2, 3, 4].map((i) => (
-            <Skeleton key={i} className="h-36 rounded-sm" />
-          ))}
-        </div>
-        <div className="grid gap-4 md:grid-cols-2">
-          {[1, 2].map((i) => (
-            <Skeleton key={i} className="h-64 rounded-sm" />
-          ))}
-        </div>
-      </div>
-    );
-  }
-  
-  if (isError) {
-    return (
-      <div className="flex-1 flex items-center justify-center p-8">
-        <Card className="max-w-md w-full">
-          <CardHeader>
-            <CardTitle className="text-destructive">Couldn't load the report</CardTitle>
-            <CardDescription>
-              {error instanceof Error ? error.message : 'An unexpected error occurred'}
-            </CardDescription>
-          </CardHeader>
-          <CardContent>
-            <Button 
-              onClick={handleRefresh}
-              className="w-full gap-2"
-              disabled={isFetching}
-            >
-              <RefreshCw className={`h-4 w-4 ${isFetching ? 'animate-spin' : ''}`} />
-              Try Again
-            </Button>
-          </CardContent>
-        </Card>
-      </div>
-    );
-  }
-
   return (
     <PageShell
       title="Reports"
-      subtitle="Income, parts cost and profit for the period you pick."
+      subtitle="Earned, collected and profit, from your jobs and payments."
       actions={
-        <>
-          <Select
-            value={dateRange}
-            onValueChange={(value: DateRange) => {
-              setDateRange(value);
-              if (value === 'custom') {
-                setCustomRange((prev) => prev?.from ? prev : { from: new Date(), to: new Date() });
-              }
-            }}
-          >
-            <SelectTrigger className="h-11 w-[150px]" aria-label="Report period">
-              <Calendar className="mr-2 h-4 w-4" aria-hidden />
-              <SelectValue />
-            </SelectTrigger>
-            <SelectContent>
-              <SelectItem value="today">Today</SelectItem>
-              <SelectItem value="week">This week</SelectItem>
-              <SelectItem value="month">This month</SelectItem>
-              <SelectItem value="lastMonth">Last month</SelectItem>
-              <SelectItem value="all">All time</SelectItem>
-              <SelectItem value="custom">Custom…</SelectItem>
-            </SelectContent>
-          </Select>
-          {dateRange === 'custom' && (
-            <Popover>
-              <PopoverTrigger asChild>
-                <Button variant="outline" className={cn('justify-start text-left font-normal', !customRange?.from && 'text-muted-foreground')}>
-                  <Calendar className="mr-2 h-4 w-4" aria-hidden />
-                  {customRange?.from ? (
-                    customRange.to && differenceInCalendarDays(customRange.to, customRange.from) !== 0
-                      ? `${format(customRange.from, 'MMM d, yyyy')} – ${format(customRange.to, 'MMM d, yyyy')}`
-                      : format(customRange.from, 'MMM d, yyyy')
-                  ) : (
-                    'Pick a date range'
-                  )}
-                </Button>
-              </PopoverTrigger>
-              <PopoverContent className="w-auto p-0" align="end">
-                <CalendarComponent mode="range" selected={customRange} onSelect={setCustomRange} initialFocus className="pointer-events-auto p-3" />
-              </PopoverContent>
-            </Popover>
-          )}
-          <Button variant="outline" onClick={exportToCSV} disabled={data.jobs.total === 0} className="gap-2">
-            <Download className="h-4 w-4" aria-hidden />
-            Export CSV
-          </Button>
-        </>
+        <Button variant="outline" onClick={exportCsv} disabled={!data} className="gap-2">
+          <Download className="h-4 w-4" aria-hidden /> Export CSV
+        </Button>
       }
+      tabs={<PeriodPicker preset={preset} onPreset={setPreset} custom={custom} onCustom={setCustom} today={todayText} label={period?.label ?? ''} error={customError} />}
     >
-    <div className="space-y-6">
-      <MoneyPanel />
-
-      {/* Income Overview */}
-      <div>
-        <h2 className="text-lg font-semibold mb-3 px-1">Income Overview</h2>
-        <div className="grid gap-3 grid-cols-1 sm:grid-cols-2 lg:grid-cols-5">
-          <Card
-            role="button"
-            tabIndex={0}
-            onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); (e.currentTarget as HTMLElement).click(); } }}
-            onClick={() =>
-              navigateToJobs({
-                status: 'completed',
-                from: data.selection.start || undefined,
-                to: data.selection.end || undefined,
-              })
-            }
-            className="cursor-pointer transition-colors duration-base ease-out hover:border-foreground/40"
-          >
-            <CardHeader className="flex flex-row items-center justify-between space-y-0 pb-2">
-              <CardTitle className="text-sm font-medium">Income</CardTitle>
-              <div className="flex items-center gap-1">
-                {data.selection.changePct !== 0 && (
-                  data.selection.changePct > 0
-                    ? <ArrowUp className="h-4 w-4 text-success" />
-                    : <ArrowDown className="h-4 w-4 text-destructive" />
-                )}
-                <DollarSign className="h-4 w-4 text-muted-foreground" />
-              </div>
-            </CardHeader>
-            <CardContent>
-              <div className="text-2xl font-bold">{formatCurrency(data.selection.income)}</div>
-              <p className="text-xs text-muted-foreground flex items-center gap-1">
-                <span className="font-medium">{data.selection.label}</span>
-                {data.selection.start && data.selection.end && (
-                  <>
-                    <span>•</span>
-                    <span className={data.selection.changePct > 0 ? 'text-success' : data.selection.changePct < 0 ? 'text-destructive' : 'text-muted-foreground'}>
-                      {data.selection.changePct > 0 ? '+' : ''}{data.selection.changePct}%
-                    </span>
-                  </>
-                )}
-              </p>
-            </CardContent>
-          </Card>
-          
-          <Card
-            role="button"
-            tabIndex={0}
-            onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); (e.currentTarget as HTMLElement).click(); } }}
-            onClick={() =>
-              navigateToJobs({
-                status: 'completed',
-                from: data.selection.start || undefined,
-                to: data.selection.end || undefined,
-              })
-            }
-            className="cursor-pointer transition-colors duration-base ease-out hover:border-foreground/40"
-          >
-            <CardHeader className="flex flex-row items-center justify-between space-y-0 pb-2">
-              <CardTitle className="text-sm font-medium">Profit</CardTitle>
-              <CheckCircle className="h-4 w-4 text-success" />
-            </CardHeader>
-            <CardContent>
-              <div className="text-2xl font-bold">{formatCurrency(data.selection.profit)}</div>
-              <p className="text-xs text-muted-foreground">
-                Margin {data.selection.profitMargin.toFixed(1)}%
-              </p>
-            </CardContent>
-          </Card>
-
-          <Card
-            role="button"
-            tabIndex={0}
-            onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); (e.currentTarget as HTMLElement).click(); } }}
-            onClick={() =>
-              navigateToJobs({
-                status: 'completed',
-                from: data.selection.start || undefined,
-                to: data.selection.end || undefined,
-              })
-            }
-            className="cursor-pointer transition-colors duration-base ease-out hover:border-foreground/40"
-          >
-            <CardHeader className="flex flex-row items-center justify-between space-y-0 pb-2">
-              <CardTitle className="text-sm font-medium">Material Cost</CardTitle>
-              <Package className="h-4 w-4 text-muted-foreground" />
-            </CardHeader>
-            <CardContent>
-              <div className="text-2xl font-bold">{formatCurrency(data.selection.materialCost)}</div>
-              <p className="text-xs text-muted-foreground">For completed jobs</p>
-            </CardContent>
-          </Card>
-          
-          <Card
-            role="button"
-            tabIndex={0}
-            onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); (e.currentTarget as HTMLElement).click(); } }}
-            onClick={() =>
-              navigateToJobs({
-                status: 'completed',
-                from: data.selection.start || undefined,
-                to: data.selection.end || undefined,
-              })
-            }
-            className="cursor-pointer transition-colors duration-base ease-out hover:border-foreground/40"
-          >
-            <CardHeader className="flex flex-row items-center justify-between space-y-0 pb-2">
-              <CardTitle className="text-sm font-medium">Completed Jobs</CardTitle>
-              <Briefcase className="h-4 w-4 text-muted-foreground" />
-            </CardHeader>
-            <CardContent>
-              <div className="text-2xl font-bold">{data.selection.completedJobs}</div>
-              <p className="text-xs text-muted-foreground">{data.selection.label}</p>
-            </CardContent>
-          </Card>
-          
-          <Card
-            role="button"
-            tabIndex={0}
-            onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); (e.currentTarget as HTMLElement).click(); } }}
-            onClick={() =>
-              navigateToJobs({
-                status: 'completed',
-                from: data.selection.start || undefined,
-                to: data.selection.end || undefined,
-              })
-            }
-            className="cursor-pointer transition-colors duration-base ease-out hover:border-foreground/40"
-          >
-            <CardHeader className="flex flex-row items-center justify-between space-y-0 pb-2">
-              <CardTitle className="text-sm font-medium">Average Job Value</CardTitle>
-              <div className="flex items-center gap-1">
-                {data.selection.completedJobs > 0 && (
-                  <TrendingUp className="h-4 w-4 text-primary" />
-                )}
-              </div>
-            </CardHeader>
-            <CardContent>
-              <div className="text-2xl font-bold">{formatCurrency(data.selection.averageJobValue)}</div>
-              <p className="text-xs text-muted-foreground">
-                Per job • <span className="font-medium">{data.selection.completedJobs}</span> completed
-              </p>
-            </CardContent>
-          </Card>
+      {failed && (
+        <div role="alert" className="plate flex items-center justify-between gap-3 border-destructive/50 p-4 text-sm">
+          Couldn't load your reports. Check your connection.
+          <Button variant="outline" onClick={() => void load()}>Retry</Button>
         </div>
-      </div>
+      )}
 
-      {/* Charts */}
-      <div className="grid gap-4 grid-cols-1 lg:grid-cols-2">
-        <Card>
-          <CardHeader>
-            <CardTitle>Income Trend</CardTitle>
-            <CardDescription>
-              {data.selection.label}
-            </CardDescription>
-          </CardHeader>
-          <CardContent>
-            {data.weeklyIncome.every(day => day.amount === 0) ? (
-              <div className="h-[200px] sm:h-[250px] flex flex-col items-center justify-center text-center p-4 sm:p-6">
-                <DollarSign className="h-12 w-12 text-muted-foreground/50 mb-3" />
-                <h3 className="font-semibold text-lg mb-2">No Income Data</h3>
-                <p className="text-sm text-muted-foreground">
-                  Start adding jobs to see your weekly income trends
-                </p>
-              </div>
-            ) : (
-              <ResponsiveContainer width="100%" height={250}>
-                <BarChart data={data.weeklyIncome}>
-                <CartesianGrid strokeDasharray="3 3" className="stroke-muted" />
-                <XAxis 
-                  dataKey="date" 
-                  className="text-xs"
-                  tick={{ fill: 'currentColor' }}
-                />
-                <YAxis 
-                  className="text-xs"
-                  tick={{ fill: 'currentColor' }}
-                  tickFormatter={(value) => `$${value}`}
-                />
-                <Tooltip 
-                  content={({ active, payload }) => {
-                    if (active && payload && payload.length) {
-                      return (
-                        <div className="bg-popover border rounded-lg shadow-lg p-3">
-                          <p className="text-sm font-medium">{payload[0].payload.date}</p>
-                          <p className="text-sm text-primary font-bold">
-                            {formatCurrency(payload[0].value as number)}
-                          </p>
-                        </div>
-                      );
-                    }
-                    return null;
-                  }}
-                />
-                <Bar 
-                  dataKey="amount" 
-                  fill="hsl(var(--primary))" 
-                  radius={[8, 8, 0, 0]}
-                  className="hover:opacity-80 transition-opacity"
-                />
-                </BarChart>
-              </ResponsiveContainer>
-            )}
-          </CardContent>
-        </Card>
+      {!jobs && !failed && (
+        <div className="grid grid-cols-2 gap-2 lg:grid-cols-3 xl:grid-cols-6">
+          {[0, 1, 2, 3, 4, 5].map((i) => <Skeleton key={i} className="h-20 rounded-sm" />)}
+        </div>
+      )}
 
-        {/* Monthly Income (Last 6 Months) */}
-        <Card>
-          <CardHeader>
-            <CardTitle>Monthly Income</CardTitle>
-            <CardDescription>Last 6 months</CardDescription>
-          </CardHeader>
-          <CardContent>
-            {data.monthlyIncomeSeries.every(month => month.amount === 0) ? (
-              <div className="flex h-[250px] flex-col items-center justify-center p-6 text-center">
-                <TrendingUp className="mb-3 h-10 w-10 text-muted-foreground/40" />
-                <h3 className="font-semibold">Monthly trend will appear here</h3>
-                <p className="mt-1 max-w-xs text-sm text-muted-foreground">Complete your first paid job to start tracking revenue over time.</p>
-                <Button className="mt-4" size="sm" onClick={() => navigate('/jobs?new=true')}>Create a job</Button>
-              </div>
-            ) : <ResponsiveContainer width="100%" height={250}>
-              <BarChart data={data.monthlyIncomeSeries}>
-                <CartesianGrid strokeDasharray="3 3" className="stroke-muted" />
-                <XAxis dataKey="month" className="text-xs" tick={{ fill: 'currentColor' }} />
-                <YAxis className="text-xs" tick={{ fill: 'currentColor' }} tickFormatter={(v) => `$${v}`} />
-                <Tooltip 
-                  content={({ active, payload }) => {
-                    if (active && payload && payload.length) {
-                      return (
-                        <div className="bg-popover border rounded-lg shadow-lg p-3">
-                          <p className="text-sm font-medium">{payload[0].payload.month}</p>
-                          <p className="text-sm text-primary font-bold">{formatCurrency(payload[0].payload.amount)}</p>
-                        </div>
-                      );
-                    }
-                    return null;
-                  }}
-                />
-                <Bar dataKey="amount" fill="hsl(var(--primary))" radius={[8,8,0,0]} />
-              </BarChart>
-            </ResponsiveContainer>}
-          </CardContent>
-        </Card>
+      {data && period && (
+        <>
+          <section aria-label={`Totals for ${period.label}`} className="space-y-2">
+            <div className="grid grid-cols-2 gap-2 lg:grid-cols-3 xl:grid-cols-6">
+              <Stat title="Earned" value={formatCurrency(data.totals.earned)} detail={`${data.totals.jobs} ${data.totals.jobs === 1 ? 'job' : 'jobs'} completed`} />
+              <Stat title="Collected" value={formatCurrency(data.totals.collected)} detail="Payments received" />
+              <Stat title="Parts cost" value={formatCurrency(data.totals.parts)} detail="On those jobs" />
+              <Stat title="Gross profit" value={formatCurrency(data.totals.profit)} detail={data.totals.earned > 0 ? `${Math.round((data.totals.profit / data.totals.earned) * 100)}% margin` : 'Earned minus parts'} tone={data.totals.profit < 0 ? 'text-destructive' : undefined} />
+              <Stat title="Average job" value={formatCurrency(data.totals.average)} detail="Earned per completed job" />
+              <Stat title="Owed right now" value={formatCurrency(owedTotal)} detail={`${data.owing.length} completed ${data.owing.length === 1 ? 'job' : 'jobs'}, any date`} tone={owedTotal > 0 ? 'text-warning' : undefined} />
+            </div>
+            <p className="text-sm text-muted-foreground">
+              Earned is the price of jobs completed in this period. Collected is money received in it, which can be for older jobs. Operating expenses aren't tracked yet, so this is gross profit, not net.
+              {stockValue !== null && <> Stock on hand: {formatCurrency(stockValue)} at cost.</>}
+            </p>
+          </section>
 
-        {/* Service Distribution */}
-        <Card>
-          <CardHeader>
-            <CardTitle>Service Distribution</CardTitle>
-            <CardDescription>Jobs by service type</CardDescription>
-          </CardHeader>
-          <CardContent>
-            {data.serviceDistribution.length === 0 ? (
-              <div className="h-[250px] flex flex-col items-center justify-center text-center p-6">
-                <Briefcase className="h-12 w-12 text-muted-foreground/50 mb-3" />
-                <h3 className="font-semibold text-lg mb-2">No Service Data</h3>
-                <p className="text-sm text-muted-foreground mb-4">
-                  Create jobs to see service type distribution
-                </p>
-              </div>
-            ) : (
-              <ResponsiveContainer width="100%" height={250}>
-                <BarChart data={data.serviceDistribution} layout="vertical" margin={{ left: 24 }}>
-                  <CartesianGrid strokeDasharray="3 3" className="stroke-muted" />
-                  <XAxis type="number" className="text-xs" tick={{ fill: 'currentColor' }} />
-                  <YAxis type="category" dataKey="type" className="text-xs" tick={{ fill: 'currentColor' }} width={120} />
-                  <Tooltip 
-                    content={({ active, payload }) => {
-                      if (active && payload && payload.length) {
-                        return (
-                          <div className="bg-popover border rounded-lg shadow-lg p-3">
-                            <p className="text-sm font-medium">{payload[0].payload.type}</p>
-                            <p className="text-sm text-primary font-bold">{payload[0].payload.count} jobs</p>
-                          </div>
-                        );
-                      }
-                      return null;
-                    }}
-                  />
-                  <Bar dataKey="count" fill="hsl(var(--primary))" radius={[8,8,8,8]} />
-                </BarChart>
-              </ResponsiveContainer>
-            )}
-          </CardContent>
-        </Card>
-
-        {/* Financial Analytics Section */}
-        <Card className="col-span-full">
-          <CardHeader>
-            <CardTitle>Financial Analytics</CardTitle>
-            <CardDescription>Inventory investment and monthly profit analysis</CardDescription>
-          </CardHeader>
-          <CardContent>
-            {/* Inventory Investment KPI */}
-            <div className="mb-6 p-4 plate">
-              <div className="flex items-center justify-between">
-                <div>
-                  <p className="text-sm text-muted-foreground mb-1">Total Inventory Investment</p>
-                  <p className="text-3xl font-bold text-success">
-                    {formatCurrency(data.financial.inventoryInvestment)}
-                  </p>
-                  <p className="text-xs text-muted-foreground mt-1">
-                    Sum of all unit costs × quantities in stock
-                  </p>
-                </div>
-                <Package className="h-12 w-12 text-success opacity-50" />
+          <section className="plate min-w-0" aria-labelledby="breakdown-heading">
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border px-4 py-2">
+              <h2 id="breakdown-heading" className="text-lg font-bold">By {data.effective}</h2>
+              <div className="flex gap-1" role="group" aria-label="Group by">
+                {grains.map(([value, label]) => (
+                  <Button key={value} size="sm" variant={data.effective === value ? 'default' : 'outline'} aria-pressed={data.effective === value} onClick={() => setGrain(value)}>
+                    {label}
+                  </Button>
+                ))}
               </div>
             </div>
-
-            {data.jobs.completed > 0 ? <>
-            <div className="overflow-x-auto">
-              <table className="w-full">
-                <thead>
-                  <tr className="border-b">
-                    <th className="text-left py-3 px-4 font-semibold text-sm">Month</th>
-                    <th className="text-right py-3 px-4 font-semibold text-sm">Jobs</th>
-                    <th className="text-right py-3 px-4 font-semibold text-sm">Material Cost</th>
-                    <th className="text-right py-3 px-4 font-semibold text-sm">Revenue</th>
-                    <th className="text-right py-3 px-4 font-semibold text-sm">Profit</th>
-                    <th className="text-right py-3 px-4 font-semibold text-sm">Margin %</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {data.financial.monthlyAnalysis.map((month, idx) => (
-                    <tr key={idx} className="border-b hover:bg-muted/50 transition-colors">
-                      <td className="py-3 px-4 font-medium">{month.month}</td>
-                      <td className="text-right py-3 px-4 text-muted-foreground">{month.jobCount}</td>
-                      <td className="text-right py-3 px-4 text-foreground">
-                        {formatCurrency(month.materialCost)}
-                      </td>
-                      <td className="text-right py-3 px-4 font-medium">
-                        {formatCurrency(month.revenue)}
-                      </td>
-                      <td className="text-right py-3 px-4 font-semibold">
-                        <span className={month.profit >= 0 ? 'text-success' : 'text-destructive'}>
-                          {formatCurrency(month.profit)}
-                        </span>
-                      </td>
-                      <td className="text-right py-3 px-4">
-                        <span className={`font-medium ${
-                          month.profitMargin >= 50 ? 'text-success' :
-                          month.profitMargin >= 25 ? 'text-warning' :
-                          'text-destructive'
-                        }`}>
-                          {month.profitMargin.toFixed(1)}%
-                        </span>
-                      </td>
+            {data.rows.length === 0 ? (
+              <p className="px-4 py-6 text-center text-sm text-muted-foreground">No jobs completed and no payments received in this period.</p>
+            ) : (
+              <div className="overflow-x-auto">
+                <table className="w-full text-[13px] tabular-nums sm:text-sm">
+                  <thead className="text-muted-foreground">
+                    <tr>
+                      <th className="px-2 py-2 text-left font-medium sm:px-4">Period</th>
+                      <th className="hidden px-2 py-2 text-right font-medium sm:table-cell">Jobs</th>
+                      <th className="px-2 py-2 text-right font-medium">Earned</th>
+                      <th className="px-2 py-2 text-right font-medium">Collected</th>
+                      <th className="hidden px-2 py-2 text-right font-medium sm:table-cell">Parts</th>
+                      <th className="px-2 py-2 text-right font-medium sm:px-4">Profit</th>
                     </tr>
-                  ))}
-                  {/* Totals Row */}
-                  <tr className="bg-muted/50 font-semibold">
-                    <td className="py-3 px-4">Total</td>
-                    <td className="text-right py-3 px-4">
-                      {data.financial.monthlyAnalysis.reduce((sum, m) => sum + m.jobCount, 0)}
-                    </td>
-                    <td className="text-right py-3 px-4 text-foreground">
-                      {formatCurrency(data.financial.monthlyAnalysis.reduce((sum, m) => sum + m.materialCost, 0))}
-                    </td>
-                    <td className="text-right py-3 px-4">
-                      {formatCurrency(data.financial.monthlyAnalysis.reduce((sum, m) => sum + m.revenue, 0))}
-                    </td>
-                    <td className="text-right py-3 px-4 text-success">
-                      {formatCurrency(data.financial.monthlyAnalysis.reduce((sum, m) => sum + m.profit, 0))}
-                    </td>
-                    <td className="text-right py-3 px-4">
-                      {(() => {
-                        const totalRevenue = data.financial.monthlyAnalysis.reduce((sum, m) => sum + m.revenue, 0);
-                        const totalProfit = data.financial.monthlyAnalysis.reduce((sum, m) => sum + m.profit, 0);
-                        const avgMargin = totalRevenue > 0 ? (totalProfit / totalRevenue) * 100 : 0;
-                        return `${avgMargin.toFixed(1)}%`;
-                      })()}
-                    </td>
-                  </tr>
-                </tbody>
-              </table>
-            </div>
-
-            {/* Summary Insights */}
-            <div className="mt-6 grid grid-cols-1 md:grid-cols-3 gap-4">
-              <div className="p-4 plate">
-                <p className="text-xs text-muted-foreground mb-1">Total Materials Used</p>
-                <p className="text-xl font-bold text-foreground">
-                  {formatCurrency(data.financial.monthlyAnalysis.reduce((sum, m) => sum + m.materialCost, 0))}
-                </p>
-              </div>
-              <div className="p-4 plate">
-                <p className="text-xs text-muted-foreground mb-1">Total Revenue (6 months)</p>
-                <p className="text-xl font-bold">
-                  {formatCurrency(data.financial.monthlyAnalysis.reduce((sum, m) => sum + m.revenue, 0))}
-                </p>
-              </div>
-              <div className="plate p-4">
-                <p className="text-xs text-muted-foreground mb-1">Total Profit (6 months)</p>
-                <p className="text-xl font-bold text-success">
-                  {formatCurrency(data.financial.monthlyAnalysis.reduce((sum, m) => sum + m.profit, 0))}
-                </p>
-              </div>
-            </div>
-            </> : (
-              <div className="rounded-lg border border-dashed p-6 text-center">
-                <TrendingUp className="mx-auto mb-3 h-9 w-9 text-muted-foreground/50" />
-                <h3 className="font-semibold">Profit reporting starts with your first completed job</h3>
-                <p className="mt-1 text-sm text-muted-foreground">Inventory investment is ready. Complete a job to see material cost, revenue, profit, and margin here.</p>
+                  </thead>
+                  <tbody>
+                    {data.rows.map((r) => (
+                      <tr key={r.key} className="border-t border-border">
+                        <td className="px-2 py-2 sm:px-4">
+                          {/* The weekday is dropped on phones so all the money columns fit; the date and year stay. */}
+                          <span className="sm:hidden">{r.label.replace(/^[A-Z][a-z]{2} (?=[A-Z])/, '')}</span>
+                          <span className="hidden sm:inline">{r.label}</span>
+                        </td>
+                        <td className="hidden px-2 py-2 text-right sm:table-cell">{r.jobs}</td>
+                        <td className="px-2 py-2 text-right">{formatCurrency(r.earned)}</td>
+                        <td className="px-2 py-2 text-right">{formatCurrency(r.collected)}</td>
+                        <td className="hidden px-2 py-2 text-right sm:table-cell">{formatCurrency(r.parts)}</td>
+                        <td className="px-2 py-2 text-right sm:px-4">{formatCurrency(r.profit)}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                  <tfoot>
+                    <tr className="border-t-2 border-foreground/70 font-semibold">
+                      <td className="px-2 py-2 sm:px-4">Total</td>
+                      <td className="hidden px-2 py-2 text-right sm:table-cell">{data.totals.jobs}</td>
+                      <td className="px-2 py-2 text-right">{formatCurrency(data.totals.earned)}</td>
+                      <td className="px-2 py-2 text-right">{formatCurrency(data.totals.collected)}</td>
+                      <td className="hidden px-2 py-2 text-right sm:table-cell">{formatCurrency(data.totals.parts)}</td>
+                      <td className="px-2 py-2 text-right sm:px-4">{formatCurrency(data.totals.profit)}</td>
+                    </tr>
+                  </tfoot>
+                </table>
               </div>
             )}
-          </CardContent>
-        </Card>
+            {data.hidden > 0 && data.rows.length > 0 && (
+              <p className="border-t border-border px-4 py-2 text-[13px] text-muted-foreground">{data.hidden} empty {unit} not shown.</p>
+            )}
+          </section>
 
-        {/* Recent Activity */}
-        <Card>
-          <CardHeader>
-            <div className="flex items-center justify-between">
-              <div>
-                <CardTitle>Recent Activity</CardTitle>
-                <CardDescription>Latest jobs and actions</CardDescription>
-              </div>
-              <Button variant="outline" size="sm" onClick={() => navigate('/jobs')}>
-                View All
-              </Button>
-            </div>
-          </CardHeader>
-          <CardContent>
-            <div className="space-y-4">
-              {data.jobs.recent.length > 0 ? (
-                data.jobs.recent.map((job) => (
-                  <button
-                    type="button"
-                    key={job.id}
-                    className="flex w-full items-center justify-between p-3 border rounded-lg text-left hover:bg-muted/50 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                    onClick={() => navigate(`/jobs?job=${encodeURIComponent(job.id)}`)}
-                  >
-                    <div className="flex items-center space-x-4">
-                      <div className={`p-2 rounded-full ${
-                        job.status === 'completed' 
-                          ? 'bg-success/10 text-success' 
-                          : job.status === 'in_progress'
-                          ? 'bg-primary/10 text-primary dark:bg-primary/20'
-                          : 'bg-warning/10 text-warning'
-                      }`}>
-                        {job.status === 'completed' ? (
-                          <CheckCircle className="h-5 w-5" />
-                        ) : job.status === 'in_progress' ? (
-                          <Clock className="h-5 w-5" />
-                        ) : (
-                          <AlertCircle className="h-5 w-5" />
-                        )}
-                      </div>
-                      <div>
-                        <p className="font-medium">{job.service_type}</p>
-                        <p className="text-sm text-muted-foreground">{job.customer_name}</p>
-                      </div>
-                    </div>
-                    <div className="text-right">
-                      <p className="font-medium">{formatCurrency(job.price)}</p>
-                      <p className="text-xs text-muted-foreground">
-                        {format(new Date(job.created_at), 'MMM d, yyyy')}
-                      </p>
-                    </div>
-                  </button>
-                ))
+          <MonthlyChart points={chart} range={chartRange} onRange={setChartRange} />
+
+          <div className="grid gap-4 lg:grid-cols-2">
+            <section className="plate min-w-0" aria-labelledby="service-heading">
+              <h2 id="service-heading" className="border-b border-border px-4 py-3 text-lg font-bold">By service</h2>
+              {data.services.length === 0 ? (
+                <p className="px-4 py-3 text-sm text-muted-foreground">No completed jobs in this period.</p>
               ) : (
-                <div className="flex flex-col items-center justify-center py-12 text-center">
-                  <FileText className="h-16 w-16 text-muted-foreground/50 mb-4" />
-                  <h3 className="font-semibold text-lg mb-2">No Recent Activity</h3>
-                  <p className="text-sm text-muted-foreground mb-6 max-w-sm">
-                    Get started by creating a job, adding inventory, or adding a customer.
-                  </p>
-                  <div className="flex gap-2">
-                    <Button onClick={() => navigate('/jobs?new=true')} size="sm">
-                      <Plus className="h-4 w-4 mr-2" />
-                      Create Job
-                    </Button>
-                    <Button onClick={() => navigate('/customers')} variant="outline" size="sm">
-                      <Users className="h-4 w-4 mr-2" />
-                      Add Customer
-                    </Button>
-                  </div>
-                </div>
+                <table className="w-full text-[13px] tabular-nums sm:text-sm">
+                  <thead className="text-muted-foreground">
+                    <tr>
+                      <th className="px-4 py-2 text-left font-medium">Service</th>
+                      <th className="px-2 py-2 text-right font-medium">Jobs</th>
+                      <th className="px-2 py-2 text-right font-medium">Earned</th>
+                      <th className="px-4 py-2 text-right font-medium">Profit</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {data.services.map((s) => (
+                      <tr key={s.type} className="border-t border-border">
+                        <td className="px-4 py-2">{formatJobType(s.type)}</td>
+                        <td className="px-2 py-2 text-right">{s.jobs}</td>
+                        <td className="px-2 py-2 text-right">{formatCurrency(s.earned)}</td>
+                        <td className="px-4 py-2 text-right">{formatCurrency(s.profit)}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
               )}
-            </div>
-          </CardContent>
-        </Card>
-      </div>
-    </div>
+            </section>
+
+            <section className="plate min-w-0" aria-labelledby="owing-heading">
+              <div className="border-b border-border px-4 py-3">
+                <h2 id="owing-heading" className="text-lg font-bold">Owed right now</h2>
+                <p className="text-sm text-muted-foreground tabular-nums">
+                  {formatCurrency(owedTotal)} across {data.owing.length} completed {data.owing.length === 1 ? 'job' : 'jobs'}
+                </p>
+              </div>
+              {data.owing.length === 0 ? (
+                <p className="px-4 py-3 text-sm text-muted-foreground">Every completed job is paid.</p>
+              ) : (
+                <ul className="max-h-80 divide-y divide-border overflow-y-auto">
+                  {data.owing.map(({ job, owed }) => {
+                    const j = job as Job;
+                    return (
+                      <li key={j.id}>
+                        <Link to={`/jobs?job=${j.id}`} className="flex items-center gap-3 px-4 py-2 text-sm hover:bg-accent">
+                          <span className="min-w-0 flex-1">
+                            <span className="block truncate font-medium">{j.customers?.name || vehicleLine(j) || formatJobType(j.job_type)}</span>
+                            <span className="block truncate text-muted-foreground">{jobRef(j)} · {vehicleLine(j) || formatJobType(j.job_type)}</span>
+                          </span>
+                          <span className="font-semibold tabular-nums">{formatCurrency(owed)}</span>
+                        </Link>
+                      </li>
+                    );
+                  })}
+                </ul>
+              )}
+            </section>
+          </div>
+        </>
+      )}
     </PageShell>
   );
 }
