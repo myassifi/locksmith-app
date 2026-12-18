@@ -1,14 +1,35 @@
-import { useCallback } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { api } from '@/integrations/api/client';
 import { toast } from '@/hooks/use-toast';
 import { ToastAction } from '@/components/ui/toast';
 import { useConfirm } from '@/components/ConfirmDialog';
-import { formatJobType, partName, vehicleLine, type Job } from '@/lib/jobs';
+import { balanceDue, formatJobType, partName, paymentMethods, vehicleLine, type Job } from '@/lib/jobs';
+import { formatCurrency } from '@/lib/format';
 
 interface StockLine {
   name: string;
   used: number;
   before: number;
+}
+
+/** Finishing a job is when the money is collected, so offer to record it in the same step. */
+function PaidNow({ amount, onChange }: { amount: number; onChange: (method: string | null) => void }) {
+  const [on, setOn] = useState(true);
+  const [method, setMethod] = useState('cash');
+  useEffect(() => onChange(on ? method : null), [on, method, onChange]);
+  return (
+    <div className="plate flex flex-wrap items-center gap-3 p-3 text-foreground">
+      <label className="flex min-w-0 flex-1 items-center gap-2 font-medium">
+        <input type="checkbox" className="h-5 w-5 accent-[hsl(var(--primary))]" checked={on} onChange={(e) => setOn(e.target.checked)} />
+        Customer paid {formatCurrency(amount)} today
+      </label>
+      {on && (
+        <select aria-label="Payment method" className="h-10 rounded-md border border-input bg-background px-2 text-sm" value={method} onChange={(e) => setMethod(e.target.value)}>
+          {paymentMethods.map((m) => <option key={m.value} value={m.value}>{m.label}</option>)}
+        </select>
+      )}
+    </div>
+  );
 }
 
 /**
@@ -17,6 +38,8 @@ interface StockLine {
  */
 export function useCompleteJob(onChanged: () => void, onCompleted?: (job: Job) => void) {
   const { confirm, dialog } = useConfirm();
+  const payMethod = useRef<string | null>(null);
+  const setPayMethod = useCallback((method: string | null) => { payMethod.current = method; }, []);
 
   const complete = useCallback(
     async (job: Job) => {
@@ -37,6 +60,8 @@ export function useCompleteJob(onChanged: () => void, onCompleted?: (job: Job) =
       const who = job.customers?.name ? ` for ${job.customers.name}` : '';
       const what = vehicleLine(job) || formatJobType(job.job_type);
 
+      const owed = balanceDue(job);
+      payMethod.current = null;
       const ok = await confirm({
         title: `Complete ${what}${who}?`,
         confirmLabel: lines.length ? 'Complete and take from stock' : 'Complete job',
@@ -66,6 +91,7 @@ export function useCompleteJob(onChanged: () => void, onCompleted?: (job: Job) =
             ) : (
               <p>This is an older job; its parts were counted by hand, so stock won't change.</p>
             )}
+            {owed > 0 && <PaidNow amount={owed} onChange={setPayMethod} />}
           </div>
         ),
       });
@@ -74,8 +100,18 @@ export function useCompleteJob(onChanged: () => void, onCompleted?: (job: Job) =
       const previous = job.status;
       try {
         const updated = await api.updateJob(job.id, { expectedVersion: job.version, status: 'completed' });
+        let paid = false;
+        if (payMethod.current && owed > 0) {
+          try {
+            await api.addPayment(job.id, { amount: owed, method: payMethod.current });
+            paid = true;
+          } catch {
+            /* The job is completed either way; the toast says the payment still needs recording. */
+          }
+        }
         onChanged();
-        const summary = `${lines.length ? lines.map((l) => `${l.used} × ${l.name}, ${Math.max(0, l.before - l.used)} left`).join('; ') : 'No stock changed'}. Record the payment from its job card.`;
+        const stockText = lines.length ? lines.map((l) => `${l.used} × ${l.name}, ${Math.max(0, l.before - l.used)} left`).join('; ') : 'No stock changed';
+        const summary = `${stockText}. ${paid ? `${formatCurrency(owed)} recorded as paid.` : owed > 0 ? 'Record the payment from its job card.' : ''}`.trim();
         toast({
           title: 'Job completed',
           description: summary,

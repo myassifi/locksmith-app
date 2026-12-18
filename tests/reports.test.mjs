@@ -99,11 +99,11 @@ test('all time starts at the first money event', () => {
   assert.equal(p.label, 'All time, since Jul 1, 2026');
 });
 
-test('finds app-recorded payments dated long after their job was completed', () => {
+test('finds payments dated long after their job was completed', () => {
   const jobs = [
     job('a', 100, at(2026, 8, 13), [{ amount: 100, paid_at: at(2026, 12, 18), method: 'unrecorded' }]),
     job('b', 100, at(2026, 8, 13), [{ amount: 100, paid_at: at(2026, 8, 14, 3), method: 'unrecorded' }]),
     job('c', 100, at(2026, 8, 13), [{ amount: 100, paid_at: at(2026, 12, 18), method: 'cash' }]),
   ];
-  assert.deepEqual(r.lateAutoPayments(jobs), { count: 1, total: 100 });
+  assert.deepEqual(r.lateAutoPayments(jobs), { count: 2, total: 200 });
 });

@@ -424,7 +424,7 @@ test('mark all paid settles only completed jobs that owe money, once, and each p
   assert.equal(undone.paymentStatus, 'unpaid');
 });
 
-test('re-dating moves only app-recorded payments back to the day the job was completed, once', async () => {
+test('re-dating moves every payment dated after its job was completed back to that day, once', async () => {
   const { user } = await fixture();
   const make = input => change(user.id, 'create', input, tx => operations.saveJob(tx, user.id, input));
   const job = await make({ jobType: 'spare_key', status: 'completed', price: 100 });
@@ -434,10 +434,15 @@ test('re-dating moves only app-recorded payments back to the day the job was com
   const today = new Date();
   await prisma.payment.create({ data: { userId: user.id, jobId: job.id, amountCents: 10000, method: 'unrecorded', note: 'Marked paid in bulk', paidAt: today } });
   await prisma.payment.create({ data: { userId: user.id, jobId: other.id, amountCents: 8000, method: 'cash', paidAt: today } });
+  const third = await make({ jobType: 'spare_key', status: 'completed', price: 50 });
+  await prisma.job.update({ where: { id: third.id }, data: { completedAt: august } });
+  await prisma.payment.create({ data: { userId: user.id, jobId: third.id, amountCents: 5000, method: 'cash', paidAt: new Date('2026-08-13T20:00:00.000Z') } });
   const run = () => change(user.id, 'redate' + randomUUID(), {}, tx => operations.redateBulkPayments(tx, user.id));
-  assert.deepEqual(await run(), { count: 1, totalCents: 10000 });
+  assert.deepEqual(await run(), { count: 2, totalCents: 18000 });
   const paidAt = id => prisma.payment.findFirstOrThrow({ where: { jobId: id } }).then(p => p.paidAt.getTime());
   assert.equal(await paidAt(job.id), august.getTime());
-  assert.equal(await paidAt(other.id), today.getTime());
+  assert.equal(await paidAt(other.id), august.getTime());
+  assert.equal(await paidAt(third.id), new Date('2026-08-13T20:00:00.000Z').getTime());
+  assert.match((await prisma.payment.findFirstOrThrow({ where: { jobId: other.id } })).note, /Date corrected from/);
   assert.deepEqual(await run(), { count: 0, totalCents: 0 });
 });

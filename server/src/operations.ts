@@ -275,13 +275,17 @@ export class Operations {
   }
 
   /**
-   * Payments the app recorded itself (method "not recorded", never typed by a person) belong to the day
-   * their job was completed. Moves any that sit more than a day and a half later back to that day.
+   * Finishing a job is when the money is collected, so a payment belongs to the day its job was completed.
+   * Moves any payment dated more than a day and a half after that back to it, and notes the old date.
    */
   async redateBulkPayments(tx: Prisma.TransactionClient, userId: string) {
-    const payments = await tx.payment.findMany({ where: { userId, method: 'unrecorded', voidedAt: null, job: { completedAt: { not: null } } }, include: { job: { select: { completedAt: true } } } });
+    const payments = await tx.payment.findMany({ where: { userId, voidedAt: null, job: { completedAt: { not: null } } }, include: { job: { select: { completedAt: true } } } });
     const late = payments.filter(payment => payment.job.completedAt && payment.paidAt.getTime() > payment.job.completedAt.getTime() + 36 * 3600 * 1000);
-    for (const payment of late) await tx.payment.update({ where: { id: payment.id }, data: { paidAt: payment.job.completedAt! } });
+    for (const payment of late) {
+      const was = payment.paidAt.toISOString().slice(0, 10);
+      const note = [payment.note, `Date corrected from ${was}`].filter(Boolean).join(' · ').slice(0, 500);
+      await tx.payment.update({ where: { id: payment.id }, data: { paidAt: payment.job.completedAt!, note } });
+    }
     return { count: late.length, totalCents: late.reduce((sum, payment) => sum + payment.amountCents, 0) };
   }
 

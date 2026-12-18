@@ -26,7 +26,12 @@ export function PaymentDialog({ job, onClose, onChanged }: PaymentDialogProps) {
   const [note, setNote] = useState('');
   const [reference, setReference] = useState('');
   const today = () => format(new Date(), 'yyyy-MM-dd');
-  const [paidOn, setPaidOn] = useState(today);
+  // Finishing a job is when the money is collected, so a finished job defaults to the day it was completed.
+  const defaultDay = () => {
+    const done = job?.completed_at ? format(new Date(job.completed_at), 'yyyy-MM-dd') : null;
+    return done && done < today() ? done : today();
+  };
+  const [paidOn, setPaidOn] = useState(defaultDay);
   const reason = useRef('');
   const [error, setError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
@@ -37,7 +42,7 @@ export function PaymentDialog({ job, onClose, onChanged }: PaymentDialogProps) {
     setAmount(job && balanceDue(job) > 0 ? balanceDue(job).toFixed(2) : '');
     setNote('');
     setReference('');
-    setPaidOn(today());
+    setPaidOn(defaultDay());
     setError(null);
   }, [job?.id]);
 
@@ -69,7 +74,7 @@ export function PaymentDialog({ job, onClose, onChanged }: PaymentDialogProps) {
       }));
       setNote('');
       setReference('');
-      setPaidOn(today());
+      setPaidOn(defaultDay());
       toast({ title: 'Payment recorded', description: `${formatCurrency(value)} by ${methodLabel(method)}` });
     } catch (err) {
       setError(err instanceof Error ? err.message : "Couldn't record the payment. Try again.");

@@ -114,7 +114,7 @@ export default function Reports() {
   const redate = async () => {
     const ok = await confirm({
       title: `Move ${late.count} ${late.count === 1 ? 'payment' : 'payments'} back to when ${late.count === 1 ? 'its job was' : 'the jobs were'} done?`,
-      description: `${formatCurrency(late.total)} was recorded with the method “not recorded” but dated after those jobs were completed, so it shows as collected later than it really was. Each one moves to the day its job was completed. Payments you entered yourself aren't touched.`,
+      description: `${formatCurrency(late.total)} is dated after those jobs were completed, so it shows as collected later than it really was. Each payment moves to the day its job was completed, and its note records the old date.`,
       confirmLabel: 'Move them',
       cancelLabel: 'Not now',
     });

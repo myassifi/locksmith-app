@@ -121,8 +121,8 @@ export function owedNow<T extends ReportJob>(jobs: T[]): { job: T; owed: number 
 }
 
 /**
- * Payments the app recorded itself ("not recorded") that are dated well after their job was completed,
- * which pulls money collected in the past into today's reports.
+ * Payments dated well after their job was completed. Finishing a job is when the money is collected,
+ * so these pull past money into today's reports.
  */
 export function lateAutoPayments(jobs: ReportJob[]) {
   let count = 0;
@@ -131,7 +131,7 @@ export function lateAutoPayments(jobs: ReportJob[]) {
     if (!job.completed_at) continue;
     const done = new Date(job.completed_at).getTime();
     for (const p of job.payments) {
-      if (p.method === 'unrecorded' && new Date(p.paid_at).getTime() > done + 36 * 3600 * 1000) {
+      if (new Date(p.paid_at).getTime() > done + 36 * 3600 * 1000) {
         count += 1;
         total += cents(p.amount);
       }
