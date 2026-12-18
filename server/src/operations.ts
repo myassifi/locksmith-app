@@ -274,6 +274,17 @@ export class Operations {
     return { count: owing.length, totalCents: owing.reduce((sum, { owed }) => sum + owed, 0) };
   }
 
+  /**
+   * Payments the app recorded itself (method "not recorded", never typed by a person) belong to the day
+   * their job was completed. Moves any that sit more than a day and a half later back to that day.
+   */
+  async redateBulkPayments(tx: Prisma.TransactionClient, userId: string) {
+    const payments = await tx.payment.findMany({ where: { userId, method: 'unrecorded', voidedAt: null, job: { completedAt: { not: null } } }, include: { job: { select: { completedAt: true } } } });
+    const late = payments.filter(payment => payment.job.completedAt && payment.paidAt.getTime() > payment.job.completedAt.getTime() + 36 * 3600 * 1000);
+    for (const payment of late) await tx.payment.update({ where: { id: payment.id }, data: { paidAt: payment.job.completedAt! } });
+    return { count: late.length, totalCents: late.reduce((sum, payment) => sum + payment.amountCents, 0) };
+  }
+
   /** Voids rather than deletes: the record stays with the date and reason, and stops counting. */
   async removePayment(tx: Prisma.TransactionClient, userId: string, jobId: string, paymentId: string, value: unknown = {}) {
     const body = object(value);

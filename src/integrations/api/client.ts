@@ -296,6 +296,10 @@ class ApiClient {
     });
   }
 
+  async redateBulkPayments() {
+    return this.request<{ count: number; totalCents: number }>('/api/payments/redate-bulk', { method: 'POST', body: JSON.stringify({}) });
+  }
+
   async markAllPaid() {
     this.jobVersions.clear();
     return this.request<{ count: number; totalCents: number }>('/api/jobs/mark-all-paid', { method: 'POST', body: JSON.stringify({}) });

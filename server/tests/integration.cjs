@@ -423,3 +423,21 @@ test('mark all paid settles only completed jobs that owe money, once, and each p
   const undone = await change(user.id, 'void', why, tx => operations.removePayment(tx, user.id, done.id, bulk.id, why));
   assert.equal(undone.paymentStatus, 'unpaid');
 });
+
+test('re-dating moves only app-recorded payments back to the day the job was completed, once', async () => {
+  const { user } = await fixture();
+  const make = input => change(user.id, 'create', input, tx => operations.saveJob(tx, user.id, input));
+  const job = await make({ jobType: 'spare_key', status: 'completed', price: 100 });
+  const other = await make({ jobType: 'spare_key', status: 'completed', price: 80 });
+  const august = new Date('2026-08-13T12:00:00.000Z');
+  await prisma.job.updateMany({ where: { id: { in: [job.id, other.id] } }, data: { completedAt: august } });
+  const today = new Date();
+  await prisma.payment.create({ data: { userId: user.id, jobId: job.id, amountCents: 10000, method: 'unrecorded', note: 'Marked paid in bulk', paidAt: today } });
+  await prisma.payment.create({ data: { userId: user.id, jobId: other.id, amountCents: 8000, method: 'cash', paidAt: today } });
+  const run = () => change(user.id, 'redate' + randomUUID(), {}, tx => operations.redateBulkPayments(tx, user.id));
+  assert.deepEqual(await run(), { count: 1, totalCents: 10000 });
+  const paidAt = id => prisma.payment.findFirstOrThrow({ where: { jobId: id } }).then(p => p.paidAt.getTime());
+  assert.equal(await paidAt(job.id), august.getTime());
+  assert.equal(await paidAt(other.id), today.getTime());
+  assert.deepEqual(await run(), { count: 0, totalCents: 0 });
+});

@@ -5,6 +5,7 @@ import { Download } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Skeleton } from '@/components/ui/skeleton';
 import { PageShell } from '@/components/mobile/PageShell';
+import { useConfirm } from '@/components/ConfirmDialog';
 import { PeriodPicker } from '@/components/reports/PeriodPicker';
 import { MonthlyChart } from '@/components/reports/MonthlyChart';
 import { api } from '@/integrations/api/client';
@@ -19,6 +20,7 @@ import {
   byService,
   chartWindow,
   earliestDate,
+  lateAutoPayments,
   monthlySeries,
   owedNow,
   resolvePeriod,
@@ -50,6 +52,7 @@ export default function Reports() {
   const [custom, setCustom] = useState({ from: format(new Date(new Date().getFullYear(), new Date().getMonth(), 1), 'yyyy-MM-dd'), to: todayText });
   const [grain, setGrain] = useState<'auto' | Grain>('auto');
   const [chartRange, setChartRange] = useState<ChartRange>('last_12');
+  const { confirm, dialog: confirmDialog } = useConfirm();
 
   const load = useCallback(async () => {
     try {
@@ -105,6 +108,28 @@ export default function Reports() {
     const w = chartWindow(chartRange, new Date());
     return monthlySeries(jobs, w.first, w.count);
   }, [jobs, chartRange]);
+
+  const late = useMemo(() => (jobs ? lateAutoPayments(jobs) : { count: 0, total: 0 }), [jobs]);
+  const [redating, setRedating] = useState(false);
+  const redate = async () => {
+    const ok = await confirm({
+      title: `Move ${late.count} ${late.count === 1 ? 'payment' : 'payments'} back to when ${late.count === 1 ? 'its job was' : 'the jobs were'} done?`,
+      description: `${formatCurrency(late.total)} was recorded with the method “not recorded” but dated after those jobs were completed, so it shows as collected later than it really was. Each one moves to the day its job was completed. Payments you entered yourself aren't touched.`,
+      confirmLabel: 'Move them',
+      cancelLabel: 'Not now',
+    });
+    if (!ok) return;
+    setRedating(true);
+    try {
+      const result = await api.redateBulkPayments();
+      toast({ title: 'Payments re-dated', description: `${result.count} moved, ${formatCurrency(result.totalCents / 100)}` });
+      await load();
+    } catch (error) {
+      toast({ title: "Couldn't move the payments", description: error instanceof Error ? error.message : 'Nothing was changed. Try again.', variant: 'destructive' });
+    } finally {
+      setRedating(false);
+    }
+  };
 
   const owedTotal = data ? data.owing.reduce((sum, e) => sum + Math.round(e.owed * 100), 0) / 100 : 0;
   const unit = data?.effective === 'day' ? 'days' : data?.effective === 'week' ? 'weeks' : 'months';
@@ -165,6 +190,16 @@ export default function Reports() {
         <div role="alert" className="plate flex items-center justify-between gap-3 border-destructive/50 p-4 text-sm">
           Couldn't load your reports. Check your connection.
           <Button variant="outline" onClick={() => void load()}>Retry</Button>
+        </div>
+      )}
+
+      {late.count > 0 && (
+        <div role="status" className="plate flex flex-wrap items-center justify-between gap-3 border-warning/60 p-4 text-sm">
+          <p className="min-w-0 flex-1">
+            <span className="font-semibold">{late.count} {late.count === 1 ? 'payment' : 'payments'} ({formatCurrency(late.total)}) {late.count === 1 ? 'is' : 'are'} dated after the job was done.</span>{' '}
+            That makes old money look collected recently.
+          </p>
+          <Button onClick={() => void redate()} disabled={redating}>{redating ? 'Moving…' : 'Fix the dates'}</Button>
         </div>
       )}
 
@@ -313,6 +348,7 @@ export default function Reports() {
           </div>
         </>
       )}
+      {confirmDialog}
     </PageShell>
   );
 }

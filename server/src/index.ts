@@ -166,6 +166,7 @@ app.put('/api/customers/:id', authMiddleware, mutation((tx, uid, req) => operati
 app.delete('/api/customers/:id', authMiddleware, mutation(async (tx, uid, req) => { await tx.customer.delete({ where: { id: String(req.params.id), userId: uid } }); return { success: true }; }, ['customers:changed', 'jobs:changed']));
 app.post('/api/jobs', authMiddleware, mutation((tx, uid, req) => operations.saveJob(tx, uid, req.body), ['jobs:changed', 'inventory:changed', 'customers:changed']));
 app.put('/api/jobs/:id', authMiddleware, mutation((tx, uid, req) => operations.saveJob(tx, uid, req.body, String(req.params.id)), ['jobs:changed', 'inventory:changed', 'customers:changed']));
+app.post('/api/payments/redate-bulk', authMiddleware, mutation((tx, uid) => operations.redateBulkPayments(tx, uid), ['jobs:changed']));
 app.post('/api/jobs/mark-all-paid', authMiddleware, mutation((tx, uid) => operations.markAllPaid(tx, uid), ['jobs:changed', 'customers:changed']));
 app.post('/api/jobs/:id/payments', authMiddleware, mutation((tx, uid, req) => operations.addPayment(tx, uid, String(req.params.id), req.body), ['jobs:changed', 'customers:changed']));
 app.delete('/api/jobs/:id/payments/:paymentId', authMiddleware, mutation((tx, uid, req) => operations.removePayment(tx, uid, String(req.params.id), String(req.params.paymentId), req.body ?? {}), ['jobs:changed', 'customers:changed']));
