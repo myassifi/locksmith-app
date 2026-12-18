@@ -29,7 +29,7 @@ before(async () => {
   await new Promise(resolve => listener.listen(0, '127.0.0.1', resolve));
   port = listener.address().port;
   await new Promise(resolve => listener.close(resolve));
-  child = spawn(process.execPath, ['dist/index.js'], { cwd: serverRoot, env: { ...process.env, DATABASE_URL: databaseUrl, JWT_SECRET: randomUUID() + randomUUID(), HOST: '127.0.0.1', PORT: String(port), UPLOAD_DIR: path.join(scratch, 'uploads') }, stdio: ['ignore', 'pipe', 'pipe'] });
+  child = spawn(process.execPath, ['dist/index.js'], { cwd: serverRoot, env: { ...process.env, DATABASE_URL: databaseUrl, JWT_SECRET: randomUUID() + randomUUID(), HOST: '127.0.0.1', PORT: String(port), UPLOAD_DIR: path.join(scratch, 'uploads'), LOGIN_DISABLED: 'false' }, stdio: ['ignore', 'pipe', 'pipe'] });
   child.stdout.on('data', chunk => { serverOutput += chunk; });
   child.stderr.on('data', chunk => { serverOutput += chunk; });
   for (let i = 0; i < 100; i++) {
@@ -367,4 +367,59 @@ test('removed payments are voided, keep their record and stop counting', async (
   assert.equal(job.paymentStatus, 'paid');
   const future = { amount: 1, method: 'cash', paidAt: '2999-01-01' };
   await assert.rejects(change(user.id, 'future', future, tx => operations.addPayment(tx, user.id, job.id, future)), /future/);
+});
+
+test('LOGIN_DISABLED opens the API without a token but never lets the password change', async () => {
+  const net = require('node:net');
+  const listener = net.createServer();
+  await new Promise(resolve => listener.listen(0, '127.0.0.1', resolve));
+  const openPort = listener.address().port;
+  await new Promise(resolve => listener.close(resolve));
+  const open = spawn(process.execPath, ['dist/index.js'], { cwd: serverRoot, env: { ...process.env, DATABASE_URL: databaseUrl, JWT_SECRET: randomUUID() + randomUUID(), HOST: '127.0.0.1', PORT: String(openPort), UPLOAD_DIR: path.join(scratch, 'uploads'), LOGIN_DISABLED: 'true' }, stdio: 'ignore' });
+  try {
+    const base = `http://127.0.0.1:${openPort}`;
+    for (let i = 0; i < 100; i++) {
+      try { if ((await fetch(base + '/health')).ok) break; } catch {}
+      await new Promise(resolve => setTimeout(resolve, 100));
+    }
+    const me = await (await fetch(base + '/auth/me')).json();
+    assert.equal(me.loginDisabled, true);
+    assert.equal((await fetch(base + '/api/inventory')).status, 200);
+    const change = await fetch(base + '/auth/profile', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ password: 'a-new-password-123' }) });
+    assert.equal(change.status, 403);
+    // The other server, started without the setting, still refuses.
+    assert.equal((await fetch(`http://127.0.0.1:${port}/api/inventory`)).status, 401);
+  } finally {
+    open.kill();
+    await new Promise(resolve => open.once('exit', resolve));
+  }
+});
+
+test('mark all paid settles only completed jobs that owe money, once, and each payment can be voided', async () => {
+  const { user } = await fixture();
+  const make = input => change(user.id, 'create', input, tx => operations.saveJob(tx, user.id, input));
+  const done = await make({ jobType: 'spare_key', status: 'completed', price: 150 });
+  const part = await make({ jobType: 'spare_key', status: 'completed', price: 200 });
+  const open = await make({ jobType: 'spare_key', status: 'scheduled', price: 99 });
+  const free = await make({ jobType: 'spare_key', status: 'completed' });
+  const deposit = { amount: 50, method: 'cash' };
+  await change(user.id, 'pay', deposit, tx => operations.addPayment(tx, user.id, part.id, deposit));
+  const key = randomUUID();
+  const run = () => change(user.id, 'mark', {}, tx => operations.markAllPaid(tx, user.id), key);
+  const first = await run();
+  assert.deepEqual(first, { count: 2, totalCents: 15000 + 15000 });
+  assert.deepEqual(await run(), first);
+  const again = await change(user.id, 'mark-again', {}, tx => operations.markAllPaid(tx, user.id));
+  assert.equal(again.count, 0);
+  const state = id => prisma.job.findUniqueOrThrow({ where: { id }, include: { payments: true } });
+  assert.equal((await state(done.id)).paymentStatus, 'paid');
+  assert.equal((await state(part.id)).payments.reduce((s, p) => s + p.amountCents, 0), 20000);
+  assert.equal((await state(open.id)).paymentStatus, 'unpaid');
+  assert.equal((await state(free.id)).payments.length, 0);
+  const bulk = (await state(done.id)).payments[0];
+  assert.equal(bulk.method, 'unrecorded');
+  assert.equal(bulk.paidAt.getTime(), (await state(done.id)).completedAt.getTime());
+  const why = { reason: 'Not actually paid' };
+  const undone = await change(user.id, 'void', why, tx => operations.removePayment(tx, user.id, done.id, bulk.id, why));
+  assert.equal(undone.paymentStatus, 'unpaid');
 });

@@ -10,6 +10,8 @@ export interface AuthUser {
   phone?: string | null;
   address?: string | null;
   createdAt?: string | null;
+  /** The server runs without sign-in: no sign-out or password screens. */
+  loginDisabled?: boolean;
 }
 interface AuthContextType {
   user: AuthUser | null;
@@ -30,13 +32,15 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     const revision = ++generation.current;
     const token = api.getToken();
     setSessionError(null);
-    if (!token) { setUser(null); setLoading(false); return; }
     setLoading(true);
     try {
       const me = await api.getMe();
       if (revision === generation.current && api.getToken() === token) setUser(me);
-    } catch {
-      if (revision === generation.current && api.getToken() === token) setSessionError('Unable to reach the server. Your session is saved. Try again when your connection returns.');
+    } catch (error) {
+      if (revision !== generation.current) return;
+      // No token and refused: sign-in is on, so show it.
+      if ((error as { status?: number }).status === 401) { setUser(null); return; }
+      if (api.getToken() === token) setSessionError('Unable to reach the server. Your session is saved. Try again when your connection returns.');
     } finally { if (revision === generation.current) setLoading(false); }
   }, []);
   useEffect(() => {

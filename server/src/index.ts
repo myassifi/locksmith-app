@@ -22,6 +22,15 @@ if (!JWT_SECRET || Buffer.byteLength(JWT_SECRET) < 32 || JWT_SECRET === 'your-se
   throw new Error('Set JWT_SECRET to a unique random secret of at least 32 bytes before starting the server.');
 }
 const secret: string = JWT_SECRET;
+// No-password mode. Everyone who can reach this server acts as the owner account: they can read and
+// change all of its data. Off unless the variable is set to exactly "true".
+const loginDisabled = process.env.LOGIN_DISABLED === 'true';
+if (loginDisabled) console.warn('LOGIN_DISABLED=true: anyone who can reach this server can see and change all data.');
+async function ownerAccount() {
+  const user = await prisma.user.findFirst({ orderBy: { createdAt: 'asc' } });
+  if (!user) throw new ApiError(503, 'No account exists yet. Create one with the create-user script.');
+  return user;
+}
 const origins = process.env.CORS_ORIGIN?.split(',').map(value => value.trim()).filter(Boolean);
 app.set('trust proxy', 1);
 app.use(cors({ origin: origins?.length ? origins : false }));
@@ -42,11 +51,13 @@ async function verifyToken(token: string) {
   return { user, expiresAt: decoded.exp };
 }
 function authMiddleware(req: AuthRequest, res: Response, next: NextFunction) {
+  if (loginDisabled) return void ownerAccount().then(user => { req.userId = user.id; next(); }).catch(next);
   const token = req.headers.authorization?.match(/^Bearer (.+)$/)?.[1];
   if (!token) return next(new ApiError(401, 'Please sign in'));
   verifyToken(token).then(({ user }) => { req.userId = user.id; next(); }).catch(next);
 }
 io.use((socket, next) => {
+  if (loginDisabled) return void ownerAccount().then(user => { socket.data.userId = user.id; next(); }).catch(() => next(new Error('Unauthorized')));
   verifyToken(String(socket.handshake.auth.token || '')).then(({ user, expiresAt }) => {
     socket.data.userId = user.id;
     socket.data.expiresAt = expiresAt;
@@ -56,7 +67,7 @@ io.use((socket, next) => {
 io.on('connection', socket => {
   socket.join(`user:${socket.data.userId}`);
   const remaining = Math.max(0, (socket.data.expiresAt || 0) * 1000 - Date.now());
-  const timer = setTimeout(() => socket.disconnect(true), remaining);
+  const timer = loginDisabled ? undefined : setTimeout(() => socket.disconnect(true), remaining);
   socket.on('disconnect', () => clearTimeout(timer));
 });
 const publicUser = (user: { id: string; email: string; businessName: string | null; phone: string | null; address: string | null; createdAt: Date }) => ({ id: user.id, email: user.email, businessName: user.businessName, phone: user.phone, address: user.address, createdAt: user.createdAt });
@@ -84,11 +95,13 @@ app.post('/auth/login', asyncRoute(async (req, res) => {
 }));
 app.get('/auth/me', authMiddleware, asyncRoute(async (req, res) => {
   const user = await prisma.user.findUniqueOrThrow({ where: { id: req.userId } });
-  res.json(publicUser(user));
+  res.json({ ...publicUser(user), loginDisabled });
 }));
 app.put('/auth/profile', authMiddleware, asyncRoute(async (req, res) => {
   const body = object(req.body);
   fields(body, ['businessName', 'phone', 'address', 'password']);
+  // Without sign-in, a visitor must not be able to set the password and lock the owner out later.
+  if (loginDisabled && body.password) throw new ApiError(403, "The password can't be changed while sign-in is turned off");
   const data: { businessName?: string | null; phone?: string | null; address?: string | null; password?: string } = {};
   for (const key of ['businessName', 'phone', 'address'] as const) if (body[key] !== undefined) data[key] = text(body[key], key);
   if (body.password) {
@@ -98,7 +111,7 @@ app.put('/auth/profile', authMiddleware, asyncRoute(async (req, res) => {
   const user = await prisma.user.update({ where: { id: req.userId }, data: { ...data, ...(data.password ? { authVersion: { increment: 1 } } : {}) } });
   if (data.password) io.in(`user:${user.id}`).disconnectSockets(true);
   const token = jwt.sign({ userId: user.id, authVersion: user.authVersion }, secret, { expiresIn: '7d', algorithm: 'HS256' });
-  res.json({ ...publicUser(user), token });
+  res.json({ ...publicUser(user), loginDisabled, token: loginDisabled ? undefined : token });
 }));
 
 const uploadDir = process.env.UPLOAD_DIR || path.resolve(__dirname, '../../uploads');
@@ -153,6 +166,7 @@ app.put('/api/customers/:id', authMiddleware, mutation((tx, uid, req) => operati
 app.delete('/api/customers/:id', authMiddleware, mutation(async (tx, uid, req) => { await tx.customer.delete({ where: { id: String(req.params.id), userId: uid } }); return { success: true }; }, ['customers:changed', 'jobs:changed']));
 app.post('/api/jobs', authMiddleware, mutation((tx, uid, req) => operations.saveJob(tx, uid, req.body), ['jobs:changed', 'inventory:changed', 'customers:changed']));
 app.put('/api/jobs/:id', authMiddleware, mutation((tx, uid, req) => operations.saveJob(tx, uid, req.body, String(req.params.id)), ['jobs:changed', 'inventory:changed', 'customers:changed']));
+app.post('/api/jobs/mark-all-paid', authMiddleware, mutation((tx, uid) => operations.markAllPaid(tx, uid), ['jobs:changed', 'customers:changed']));
 app.post('/api/jobs/:id/payments', authMiddleware, mutation((tx, uid, req) => operations.addPayment(tx, uid, String(req.params.id), req.body), ['jobs:changed', 'customers:changed']));
 app.delete('/api/jobs/:id/payments/:paymentId', authMiddleware, mutation((tx, uid, req) => operations.removePayment(tx, uid, String(req.params.id), String(req.params.paymentId), req.body ?? {}), ['jobs:changed', 'customers:changed']));
 app.delete('/api/jobs/:id', authMiddleware, mutation((tx, uid, req) => operations.deleteJob(tx, uid, String(req.params.id)), ['jobs:changed', 'inventory:changed', 'customers:changed']));

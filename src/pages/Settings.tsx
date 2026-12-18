@@ -88,6 +88,7 @@ export default function Settings() {
         </form>
 
         <div className="space-y-4">
+          {!user?.loginDisabled && (
           <form onSubmit={changePassword} className="plate space-y-4 p-4 sm:p-5">
             <div>
               <h2 className="font-narrow text-lg font-bold">Password</h2>
@@ -122,6 +123,7 @@ export default function Settings() {
               {changingPassword ? 'Changing…' : 'Change password'}
             </Button>
           </form>
+          )}
 
           <section className="plate space-y-1 p-4 text-sm sm:p-5">
             <h2 className="font-narrow text-lg font-bold">Account</h2>

@@ -246,6 +246,34 @@ export class Operations {
     return tx.job.update({ where: { id: job.id, userId, version: job.version }, data: { paymentStatus: paymentStatusFor(job.price, paid + amountCents), version: { increment: 1 } }, include: jobInclude });
   }
 
+  /**
+   * Records a full payment on every completed job that still owes money, dated the day the job was
+   * completed so reports don't pile it all into today. Method is "unrecorded"; each payment can still
+   * be removed on its own job.
+   */
+  async markAllPaid(tx: Prisma.TransactionClient, userId: string) {
+    const jobs = await tx.job.findMany({ where: { userId, status: 'completed', paymentStatus: { not: 'paid' }, price: { gt: 0 } }, include: { payments: true } });
+    const owing = jobs
+      .map(job => ({ job, owed: toCents(job.price) - paidCentsOf(job.payments) }))
+      .filter(entry => entry.owed > 0);
+    if (!owing.length) return { count: 0, totalCents: 0 };
+    await tx.payment.createMany({
+      data: owing.map(({ job, owed }) => ({
+        userId,
+        jobId: job.id,
+        amountCents: owed,
+        method: 'unrecorded',
+        note: 'Marked paid in bulk',
+        paidAt: job.completedAt ?? new Date(job.jobDate.getTime() + 12 * 3600 * 1000),
+      })),
+    });
+    await tx.job.updateMany({
+      where: { userId, id: { in: owing.map(({ job }) => job.id) } },
+      data: { paymentStatus: 'paid', version: { increment: 1 } },
+    });
+    return { count: owing.length, totalCents: owing.reduce((sum, { owed }) => sum + owed, 0) };
+  }
+
   /** Voids rather than deletes: the record stays with the date and reason, and stops counting. */
   async removePayment(tx: Prisma.TransactionClient, userId: string, jobId: string, paymentId: string, value: unknown = {}) {
     const body = object(value);

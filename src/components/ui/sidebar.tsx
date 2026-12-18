@@ -70,7 +70,7 @@ const SidebarProvider = React.forwardRef<
     const [isMobile, setIsMobile] = React.useState(false)
 
     React.useEffect(() => {
-      const mediaQuery = window.matchMedia("(max-width: 1024px)")
+      const mediaQuery = window.matchMedia("(max-width: 767px)")
       setIsMobile(mediaQuery.matches)
 
       const handleChange = () => setIsMobile(mediaQuery.matches)

@@ -1,6 +1,6 @@
 import { useState, useEffect, useRef, useMemo, useCallback } from 'react';
 import { ReceiptDialog } from '@/components/ReceiptDialog';
-import { Plus, Search, ArrowUpDown, CalendarIcon } from 'lucide-react';
+import { Plus, Search, ArrowUpDown, CalendarIcon, Wallet } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from '@/components/ui/dialog';
@@ -385,6 +385,28 @@ export default function Jobs() {
     }
   };
 
+  const markAllPaid = async () => {
+    const ok = await confirm({
+      title: `Mark ${stats.owedCount} completed ${stats.owedCount === 1 ? 'job' : 'jobs'} as paid?`,
+      description: (
+        <div className="space-y-2">
+          <p>This records a full payment of <strong>{formatCurrency(stats.owed)}</strong> in total, one on each completed job that still owes money.</p>
+          <p>Each payment is dated the day its job was completed, with the method “not recorded”. Scheduled and in-progress jobs aren't touched. You can remove any payment from its job afterwards.</p>
+        </div>
+      ),
+      confirmLabel: `Mark ${stats.owedCount} as paid`,
+      cancelLabel: 'Not now',
+    });
+    if (!ok) return;
+    try {
+      const result = await api.markAllPaid();
+      toast({ title: 'Marked as paid', description: `${result.count} ${result.count === 1 ? 'job' : 'jobs'}, ${formatCurrency(result.totalCents / 100)}` });
+      void loadJobs();
+    } catch (error) {
+      toast({ title: "Couldn't mark the jobs as paid", description: error instanceof Error ? error.message : 'Nothing was changed. Try again.', variant: 'destructive' });
+    }
+  };
+
   const cancelJob = async (job: Job) => {
     const restores = job.stock_tracked && isDone(job.status) && (job.job_inventory?.length ?? 0) > 0;
     const paid = paidAmount(job);
@@ -504,9 +526,16 @@ export default function Jobs() {
       title="Jobs"
       subtitle={loading ? 'Loading…' : `${jobs.filter((j) => isOpen(j.status)).length} open`}
       actions={
+        <>
+          {!loading && stats.owedCount > 0 && (
+            <Button variant="outline" onClick={() => void markAllPaid()} className="gap-2">
+              <Wallet className="h-4 w-4" aria-hidden /> Mark {stats.owedCount} as paid
+            </Button>
+          )}
         <Button onClick={() => openNewJob()} className="hidden gap-2 md:inline-flex">
           <Plus className="h-4 w-4" aria-hidden /> Add job
         </Button>
+        </>
       }
       tabs={
         <div className="space-y-3">

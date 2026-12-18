@@ -10,14 +10,15 @@ function syncToken() {
   socket.disconnect();
   const token = api.getToken();
   socket.auth = { token };
-  if (token && users) socket.connect();
+  if (users) socket.connect();
 }
 function acquire() {
   users++;
   if (!socket) {
     socket = io(url || undefined, { autoConnect: false, auth: { token: api.getToken() }, reconnection: true, reconnectionDelay: 1000, reconnectionDelayMax: 10000 });
     window.addEventListener(AUTH_TOKEN_EVENT, syncToken);
-    if (api.getToken()) socket.connect();
+    // The server decides whether a token is needed.
+    socket.connect();
   }
   return socket;
 }

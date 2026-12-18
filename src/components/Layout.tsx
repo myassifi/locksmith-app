@@ -117,11 +117,13 @@ export function Layout({ children }: LayoutProps) {
                       {refreshing ? 'Refreshing…' : 'Refresh data'}
                     </button>
                   </div>
-                  <div className="border-t border-border py-1">
-                    <button type="button" className={`${menuItem} text-destructive`} onClick={handleSignOut}>
-                      <LogOut className="h-4 w-4" aria-hidden /> Sign out
-                    </button>
-                  </div>
+                  {!user?.loginDisabled && (
+                    <div className="border-t border-border py-1">
+                      <button type="button" className={`${menuItem} text-destructive`} onClick={handleSignOut}>
+                        <LogOut className="h-4 w-4" aria-hidden /> Sign out
+                      </button>
+                    </div>
+                  )}
                 </PopoverContent>
               </Popover>
             </div>

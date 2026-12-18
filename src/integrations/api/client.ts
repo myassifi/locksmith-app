@@ -296,6 +296,11 @@ class ApiClient {
     });
   }
 
+  async markAllPaid() {
+    this.jobVersions.clear();
+    return this.request<{ count: number; totalCents: number }>('/api/jobs/mark-all-paid', { method: 'POST', body: JSON.stringify({}) });
+  }
+
   async addPayment(jobId: string, data: { amount: number; method: string; note?: string; reference?: string; paidAt?: string }) {
     const job = await this.request<any>(`/api/jobs/${jobId}/payments`, { method: 'POST', body: JSON.stringify(data) });
     this.jobVersions.set(jobId, job.version);
